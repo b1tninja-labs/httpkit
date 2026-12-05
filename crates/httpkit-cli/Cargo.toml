@@ -1,0 +1,30 @@
+[package]
+name = "httpkit-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line front end for httpkit: serve a directory read-only over HTTP/1.1, and check how a raw request would be answered"
+readme = "README.md"
+repository = "https://github.com/b1tninja-labs/httpkit"
+keywords = ["http", "http1", "static-server", "cli", "smuggling"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+# An allow-list, so nothing new ships by accident.
+include = ["src/**", "tests/**", "README.md"]
+publish = false # follows httpkit, which is not yet published
+
+[lib]
+name = "httpkit_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "httpkit"
+path = "src/main.rs"
+# The library crate is also called httpkit; documenting both would collide in target/doc.
+doc = false
+
+[dependencies]
+httpkit = { version = "0.1.0", path = "../httpkit" }
+
+[lints]
+workspace = true
