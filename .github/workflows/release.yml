@@ -1,0 +1,52 @@
+name: release
+# Publishes to crates.io with Trusted Publishing (OIDC): no API token is stored in this repository.
+# It runs only when a version tag is pushed, and only after the same checks as `ci` pass.
+# See docs/publishing.md for the one-time setup on crates.io and GitHub. While `publish = false` is set in a member's
+# Cargo.toml, `cargo publish` refuses that member, which is the intended safety. The version is the workspace version
+# (`[workspace.package]` in the root Cargo.toml); both publishable crates must inherit it.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - name: The tag names the workspace version of both publishable crates
+        run: |
+          ver="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          test "refs/tags/v${ver}" = "${GITHUB_REF}"
+          grep -q '^version.workspace = true' crates/httpkit/Cargo.toml
+          grep -q '^version.workspace = true' crates/httpkit-cli/Cargo.toml
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo doc --no-deps --workspace
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo package --list -p httpkit
+      - run: cargo package --list -p httpkit-cli
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      # Dependency order: the library first, then the tool that depends on it. `cargo publish` waits until the
+      # published crate is visible in the index before it returns.
+      - run: cargo publish -p httpkit
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - run: cargo publish -p httpkit-cli
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

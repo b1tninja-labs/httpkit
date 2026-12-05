@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Sans-I/O HTTP/1.1 server core: strict request-head parsing, GET and HEAD, single byte range, persistent connections, path sandbox"
-readme = "../../README.md"
-publish = false # remove once the name is confirmed free: python names.py --crates httpkit
+description = "Sans-I/O HTTP/1.1 server core: strict request-head parsing, GET and HEAD, single byte range, persistent connections, path sandbox. No sockets, no dependencies."
+readme = "README.md"
+repository = "https://github.com/b1tninja-labs/httpkit"
+keywords = ["http", "http1", "sans-io", "server", "smuggling"]
+categories = ["network-programming", "web-programming::http-server", "parser-implementations"]
+# An allow-list, so nothing new ships by accident: no capture, no fetched specification text, no agent instructions.
+include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.toml"]
+publish = false # remove only at publish time (docs/publishing.md); the name is not yet checked on crates.io
 
 [lints]
 workspace = true
