@@ -11,7 +11,6 @@ keywords = ["http", "http1", "sans-io", "server", "smuggling"]
 categories = ["network-programming", "web-programming::http-server", "parser-implementations"]
 # An allow-list, so nothing new ships by accident: no capture, no fetched specification text, no agent instructions.
 include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.toml"]
-publish = false # remove only at publish time (docs/publishing.md); the name is not yet checked on crates.io
 
 [lints]
 workspace = true
