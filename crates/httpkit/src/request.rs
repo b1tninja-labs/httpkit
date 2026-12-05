@@ -1,0 +1,529 @@
+//! Request-head parser: strict, allocation-bounded, ASCII only.
+//!
+//! The parser takes the complete head (request line, field lines, terminating empty line) and
+//! either returns a [`Request`] or a [`ParseError`] that maps to one status code. It is
+//! deliberately stricter than RFC 9112 requires where leniency is a smuggling risk:
+//!
+//! * only CRLF terminates a line; a bare LF or bare CR is refused (RFC 9112 section 2.2 allows
+//!   either refusal or repair; repair differs between implementations, which is the attack);
+//! * exactly one SP between request-line parts (section 3 allows lenient whitespace);
+//! * obsolete line folding is refused with 400 (section 5.2, first option);
+//! * whitespace before the colon is refused with 400 (section 5.1, a MUST);
+//! * any byte outside printable ASCII (plus HTAB inside values) is refused.
+
+use core::fmt;
+use core::net::{Ipv4Addr, Ipv6Addr};
+
+/// Size limits applied while parsing. Exceeding one is a refusal, never a truncation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Longest request line, excluding CRLF. RFC 9112 section 3 recommends supporting at least 8000.
+    pub max_request_line: usize,
+    /// Longest field line, excluding CRLF.
+    pub max_header_line: usize,
+    /// Most field lines.
+    pub max_headers: usize,
+    /// Largest head in total, including the final CRLF CRLF.
+    pub max_head: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_request_line: 8192,
+            max_header_line: 8192,
+            max_headers: 64,
+            max_head: 16 * 1024,
+        }
+    }
+}
+
+/// A request method this server answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// `GET`.
+    Get,
+    /// `HEAD`.
+    Head,
+}
+
+/// The HTTP version of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    /// `HTTP/1.0`.
+    Http10,
+    /// `HTTP/1.1`.
+    Http11,
+}
+
+/// A host as it appeared in the target or in `Host`. Never used for routing; the server serves
+/// the same files for every host, but a malformed one is still refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Host {
+    /// A registered name (RFC 3986 `reg-name`, without percent-encoding).
+    Name(String),
+    /// A dotted-quad IPv4 address.
+    V4(Ipv4Addr),
+    /// A bracketed IPv6 literal (no zone identifier, no `IPvFuture`).
+    V6(Ipv6Addr),
+}
+
+/// `uri-host [ ":" port ]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authority {
+    /// The host.
+    pub host: Host,
+    /// The port, if present.
+    pub port: Option<u16>,
+}
+
+/// A parsed, validated request head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The method.
+    pub method: Method,
+    /// The version.
+    pub version: Version,
+    /// The raw path, still percent-encoded, always starting with `/`. Pass to
+    /// [`crate::sanitize_path`].
+    pub path: String,
+    /// The raw query, if any (never used to pick a file).
+    pub query: Option<String>,
+    /// The effective authority: from the absolute-form target if given (RFC 9112 section 3.2.2,
+    /// paragraph 8), else from `Host`. `None` for an HTTP/1.0 request without `Host`.
+    pub authority: Option<Authority>,
+    /// Field lines, names lowercased, values trimmed of surrounding SP/HTAB, in order.
+    pub headers: Vec<(String, String)>,
+    /// Whether the connection stays open after the response (RFC 9112 section 9.3).
+    pub persistent: bool,
+}
+
+impl Request {
+    /// The first value of the header called `name` (lowercase), if any.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// How many field lines are called `name` (lowercase).
+    #[must_use]
+    pub fn header_count(&self, name: &str) -> usize {
+        self.headers.iter().filter(|(n, _)| n == name).count()
+    }
+}
+
+/// Why a head was refused. [`ParseError::status`] says what to answer; every one of them closes
+/// the connection afterwards, because the framing of what follows is no longer trustworthy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseError {
+    /// The request line is longer than the limit, or the target is (414).
+    RequestLineTooLong,
+    /// The head, a field line or the field count exceeds a limit (431).
+    HeadTooLarge,
+    /// The request line is not `method SP target SP version` with single spaces.
+    BadRequestLine,
+    /// The method is not a token.
+    BadMethod,
+    /// A method this server knows of but does not serve (405).
+    MethodNotAllowed,
+    /// A syntactically valid method this server has never heard of (501).
+    MethodNotImplemented,
+    /// `HTTP/` followed by something that is not `DIGIT "." DIGIT`.
+    BadVersion,
+    /// A well-formed version other than 1.0 and 1.1 (505).
+    VersionNotSupported,
+    /// Not origin-form or `http://` absolute-form, or illegal characters or escapes in it.
+    BadTarget,
+    /// A bare CR or LF, or a CRLF CRLF inside what was handed over as one head.
+    BareCrOrLf,
+    /// A NUL, control or non-ASCII byte.
+    BadByte,
+    /// A field line beginning with SP or HTAB (obs-fold, or whitespace after the request line).
+    ObsFold,
+    /// A field line without a colon, with an empty or non-token name, or whitespace before the colon.
+    BadFieldLine,
+    /// Missing, repeated or malformed `Host` (RFC 9112 section 3.2, paragraph 6).
+    BadHost,
+    /// Malformed `Content-Length`, or differing repeated values (RFC 9112 section 6.3, item 5).
+    BadContentLength,
+    /// `Content-Length` greater than zero: this server reads no request bodies.
+    BodyNotSupported,
+    /// `Transfer-Encoding` together with `Content-Length`, or on an HTTP/1.0 request
+    /// (RFC 9112 section 6.1, paragraphs 15 and 16).
+    ConflictingFraming,
+    /// Any `Transfer-Encoding` (501, RFC 9112 section 6.1, paragraph 11).
+    TransferEncodingUnsupported,
+}
+
+impl ParseError {
+    /// The status code to answer with.
+    #[must_use]
+    pub fn status(self) -> u16 {
+        match self {
+            Self::RequestLineTooLong => 414,
+            Self::HeadTooLarge => 431,
+            Self::MethodNotAllowed => 405,
+            Self::MethodNotImplemented | Self::TransferEncodingUnsupported => 501,
+            Self::VersionNotSupported => 505,
+            _ => 400,
+        }
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "request refused ({}): {self:?}", self.status())
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// `tchar` of RFC 9110 section 5.6.2.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn is_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_tchar)
+}
+
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn is_sub_delim(b: u8) -> bool {
+    b"!$&'()*+,;=".contains(&b)
+}
+
+/// RFC 3986 `pchar`, with `%` handled separately, plus the extra characters allowed in the part.
+fn valid_pct_string(s: &str, extra: &[u8]) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'%' {
+            if i + 2 >= b.len() {
+                return false;
+            }
+            if !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if !(is_unreserved(c) || is_sub_delim(c) || c == b':' || c == b'@' || extra.contains(&c)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Parses `uri-host [ ":" port ]` as it may appear in `Host` (RFC 9110 section 7.2) or in the
+/// authority of an absolute-form target.
+///
+/// Stricter than RFC 3986: the host must be non-empty, contains no percent-encoding, and an IPv6
+/// literal must be a plain address (no zone identifier, no `IPvFuture`); a `:` must be followed by
+/// at least one digit and the port must fit in 16 bits.
+///
+/// # Errors
+///
+/// Returns [`ParseError::BadHost`].
+pub fn parse_authority(s: &str) -> Result<Authority, ParseError> {
+    let (host_part, port_part) = if let Some(rest) = s.strip_prefix('[') {
+        let end = rest.find(']').ok_or(ParseError::BadHost)?;
+        let lit = &rest[..end];
+        let after = &rest[end + 1..];
+        let v6: Ipv6Addr = lit.parse().map_err(|_| ParseError::BadHost)?;
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':').ok_or(ParseError::BadHost)?),
+        };
+        (Host::V6(v6), port)
+    } else {
+        let (h, p) = match s.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (s, None),
+        };
+        if h.is_empty() || !h.bytes().all(|b| is_unreserved(b) || is_sub_delim(b)) {
+            return Err(ParseError::BadHost);
+        }
+        let host = h
+            .parse::<Ipv4Addr>()
+            .map_or_else(|_| Host::Name(h.to_owned()), Host::V4);
+        (host, p)
+    };
+    let port = match port_part {
+        None => None,
+        Some(p) => {
+            if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ParseError::BadHost);
+            }
+            Some(p.parse::<u16>().map_err(|_| ParseError::BadHost)?)
+        }
+    };
+    Ok(Authority {
+        host: host_part,
+        port,
+    })
+}
+
+const KNOWN_UNSERVED: &[&str] = &[
+    "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
+];
+
+struct Target {
+    path: String,
+    query: Option<String>,
+    authority: Option<Authority>,
+}
+
+fn parse_target(t: &str) -> Result<Target, ParseError> {
+    let (rest, authority) = if t.starts_with('/') {
+        (t, None)
+    } else if t.len() > 7 && t.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        let after = &t[7..];
+        let end = after.find(['/', '?']).unwrap_or(after.len());
+        let auth = parse_authority(&after[..end]).map_err(|_| ParseError::BadTarget)?;
+        let tail = &after[end..];
+        // origin-form requires "/" for an empty path (RFC 9112 section 3.2.1, paragraph 3).
+        let tail = if tail.starts_with('?') || tail.is_empty() {
+            format!("/{tail}")
+        } else {
+            tail.to_owned()
+        };
+        return finish_target(&tail, Some(auth));
+    } else {
+        return Err(ParseError::BadTarget);
+    };
+    finish_target(rest, authority)
+}
+
+fn finish_target(rest: &str, authority: Option<Authority>) -> Result<Target, ParseError> {
+    let (path, query) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    if !path.starts_with('/') || !valid_pct_string(path, b"/") {
+        return Err(ParseError::BadTarget);
+    }
+    if let Some(q) = query {
+        if !valid_pct_string(q, b"/?") {
+            return Err(ParseError::BadTarget);
+        }
+    }
+    Ok(Target {
+        path: path.to_owned(),
+        query: query.map(str::to_owned),
+        authority,
+    })
+}
+
+fn parse_content_length(values: &[&str]) -> Result<u64, ParseError> {
+    let mut seen: Option<&str> = None;
+    for v in values {
+        for item in v.split(',') {
+            let item = item.trim_matches([' ', '\t']);
+            if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ParseError::BadContentLength);
+            }
+            let canon = item.trim_start_matches('0');
+            match seen {
+                None => seen = Some(canon),
+                Some(s) if s == canon => {}
+                Some(_) => return Err(ParseError::BadContentLength),
+            }
+        }
+    }
+    let canon = seen.unwrap_or("");
+    if canon.is_empty() {
+        return Ok(0);
+    }
+    // Overflowing values saturate; anything non-zero is refused anyway.
+    Ok(canon.parse::<u64>().unwrap_or(u64::MAX))
+}
+
+/// Request line: method SP request-target SP HTTP-version (RFC 9112 section 3).
+fn parse_request_line(
+    request_line: &str,
+    limits: &Limits,
+) -> Result<(Method, Version, Target), ParseError> {
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        return Err(ParseError::BadRequestLine);
+    }
+    let (method_s, target_s, version_s) = (parts[0], parts[1], parts[2]);
+    if !is_token(method_s) {
+        return Err(ParseError::BadMethod);
+    }
+    let method = match method_s {
+        "GET" => Method::Get,
+        "HEAD" => Method::Head,
+        m if KNOWN_UNSERVED.contains(&m) => return Err(ParseError::MethodNotAllowed),
+        _ => return Err(ParseError::MethodNotImplemented),
+    };
+    let version = match version_s {
+        "HTTP/1.1" => Version::Http11,
+        "HTTP/1.0" => Version::Http10,
+        v => {
+            let b = v.as_bytes();
+            let well_formed = b.len() == 8
+                && v.starts_with("HTTP/")
+                && b[5].is_ascii_digit()
+                && b[6] == b'.'
+                && b[7].is_ascii_digit();
+            return Err(if well_formed {
+                ParseError::VersionNotSupported
+            } else {
+                ParseError::BadVersion
+            });
+        }
+    };
+    if target_s.len() > limits.max_request_line {
+        return Err(ParseError::RequestLineTooLong);
+    }
+    let target = parse_target(target_s)?;
+    Ok((method, version, target))
+}
+
+/// Message framing: this server reads no request body (RFC 9112 sections 6.1 and 6.3).
+fn check_framing(headers: &[(String, String)], version: Version) -> Result<(), ParseError> {
+    let cl_values: Vec<&str> = headers
+        .iter()
+        .filter(|(n, _)| n == "content-length")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let has_te = headers.iter().any(|(n, _)| n == "transfer-encoding");
+    let cl = if cl_values.is_empty() {
+        0
+    } else {
+        parse_content_length(&cl_values)?
+    };
+    if has_te {
+        if !cl_values.is_empty() || version == Version::Http10 {
+            return Err(ParseError::ConflictingFraming);
+        }
+        return Err(ParseError::TransferEncodingUnsupported);
+    }
+    if cl > 0 {
+        return Err(ParseError::BodyNotSupported);
+    }
+    Ok(())
+}
+
+/// Whether the connection persists after the response (RFC 9112 section 9.3).
+fn is_persistent(headers: &[(String, String)], version: Version) -> bool {
+    let mut close = false;
+    let mut keep_alive = false;
+    for (n, v) in headers {
+        if n == "connection" {
+            for tok in v.split(',') {
+                let tok = tok.trim_matches([' ', '\t']);
+                if tok.eq_ignore_ascii_case("close") {
+                    close = true;
+                } else if tok.eq_ignore_ascii_case("keep-alive") {
+                    keep_alive = true;
+                }
+            }
+        }
+    }
+    !close
+        && match version {
+            Version::Http11 => true,
+            Version::Http10 => keep_alive,
+        }
+}
+
+/// Parses one complete request head, which must end with the empty line (`CRLF CRLF`).
+///
+/// # Errors
+///
+/// Returns the [`ParseError`] describing the first problem found.
+pub fn parse_head(head: &[u8], limits: &Limits) -> Result<Request, ParseError> {
+    // A request line over its limit is 414 whatever the size of the rest: a session that sees the
+    // line before the head is complete answers 414, and the answer must not depend on whether the
+    // terminator arrived in the same read.
+    let first_line = head
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(head.len());
+    if first_line > limits.max_request_line {
+        return Err(ParseError::RequestLineTooLong);
+    }
+    if head.len() > limits.max_head {
+        return Err(ParseError::HeadTooLarge);
+    }
+    let body = head
+        .strip_suffix(b"\r\n\r\n")
+        .ok_or(ParseError::BareCrOrLf)?;
+    if body
+        .iter()
+        .any(|&b| !(b == b'\t' || b == b'\r' || b == b'\n' || (0x20..0x7f).contains(&b)))
+    {
+        return Err(ParseError::BadByte);
+    }
+    let text = core::str::from_utf8(body).map_err(|_| ParseError::BadByte)?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let field_lines: Vec<&str> = lines.collect();
+    if request_line.contains(['\r', '\n']) || field_lines.iter().any(|l| l.contains(['\r', '\n'])) {
+        return Err(ParseError::BareCrOrLf);
+    }
+
+    let (method, version, target) = parse_request_line(request_line, limits)?;
+
+    // Field lines (RFC 9112 section 5).
+    if field_lines.len() > limits.max_headers {
+        return Err(ParseError::HeadTooLarge);
+    }
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(field_lines.len());
+    for line in &field_lines {
+        if line.len() > limits.max_header_line {
+            return Err(ParseError::HeadTooLarge);
+        }
+        if line.starts_with([' ', '\t']) {
+            return Err(ParseError::ObsFold);
+        }
+        let (name, value) = line.split_once(':').ok_or(ParseError::BadFieldLine)?;
+        if !is_token(name) {
+            return Err(ParseError::BadFieldLine);
+        }
+        headers.push((
+            name.to_ascii_lowercase(),
+            value.trim_matches([' ', '\t']).to_owned(),
+        ));
+    }
+
+    // Host (RFC 9112 section 3.2, paragraphs 5-6; absolute-form wins per section 3.2.2).
+    let host_values: Vec<&str> = headers
+        .iter()
+        .filter(|(n, _)| n == "host")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if host_values.len() > 1 {
+        return Err(ParseError::BadHost);
+    }
+    let host_auth = match host_values.first() {
+        Some(v) => Some(parse_authority(v)?),
+        None if version == Version::Http11 => return Err(ParseError::BadHost),
+        None => None,
+    };
+    let authority = target.authority.or(host_auth);
+
+    check_framing(&headers, version)?;
+
+    let persistent = is_persistent(&headers, version);
+
+    Ok(Request {
+        method,
+        version,
+        path: target.path,
+        query: target.query,
+        authority,
+        headers,
+        persistent,
+    })
+}

@@ -1,5 +1,68 @@
 # Migration: what `pxekit-http` becomes
 
+## Status: the extraction is done in httpkit; the pxekit switchover is not
+
+Done 2026-12-05 against `D:\code\pxekit` `main` (HEAD `085c63e`), crate `crates/pxekit-http`, read only. httpkit now holds
+the generic HTTP/1.1 core and its tests; `pxekit` was **not** edited. The plan below ("The end state" onward) was written
+earlier against the branch `http`; where it differs from this section, this section is current.
+
+### The split that was made
+
+| Stays in `pxekit-http` (UEFI HTTP Boot) | Moved to `httpkit` (generic HTTP/1.1) |
+|---|---|
+| `src/bootfile.rs` (`BootHost`, `BootUrlError`, `boot_url`, `dhcpv4_option67`, `dhcpv6_option59`) | `src/request.rs`, `response.rs`, `range.rs`, `sandbox.rs`, `session.rs`, `provider.rs` |
+| `src/content_type.rs` (`ContentTypePolicy`, `content_type_for`, the `.efi`, `.iso`, `.img` labels) | the same modules' unit tests |
+| `tests/boot_url.rs` | `tests/{parser,smuggling,session,range,response,sandbox,fuzz,hostile_limits,hostile_range,hostile_smuggling,hostile_split,hostile_sweep}.rs`, `tests/common/`, `tests/hostile_common/` (94 tests in httpkit, with its one added test) |
+| the test `boot_url_name_length_limit_is_inclusive` (it was the last test in `hostile_sweep.rs`) | the content-type test, as `session.rs::content_type_hook` with a local function |
+
+It split cleanly: the only code change in the moved modules is `Config::content_types`. It was a `ContentTypePolicy` (UEFI
+labels); in httpkit it is a plain function `fn(&SafePath) -> &'static str` (`httpkit::ContentTypeFn`, default
+`httpkit::octet_stream`), so `Config` stays `Copy` and `Default`. Nothing else in the moved code knows about UEFI.
+
+### What `pxekit` must change
+
+1. **Dependency.** In `crates/pxekit-http/Cargo.toml` add `httpkit = { path = "../../../httpkit" }` (that is `D:\code\httpkit`
+   from `D:\code\pxekit\crates\pxekit-http`; verified with a scratch consumer crate on `path = ".../httpkit/crates/httpkit"`).
+   httpkit builds in its own workspace (edition 2024, MSRV 1.85, same lints); a path dependency on a crate that belongs to
+   another workspace is fine. The commit message must say why the dependency is added (`AGENTS.md`), and CI must have `D:\code\httpkit`
+   next to `pxekit` until there is a remote (owner decision D9).
+2. **`crates/pxekit-http/src/lib.rs`.** Delete `pub mod provider, range, request, response, sandbox, session`. Keep `pub mod bootfile; pub mod content_type;`.
+   Re-export the old names so `pxeserve` compiles unchanged:
+   `pub use httpkit::{Authority, Config, ContentTypeFn, FileProvider, Host, Limits, MemoryFiles, Method, ParseError, PathError, RangeOutcome, Request, ResponseError, SafePath, Session, Status, Version, encode_head, evaluate_range, octet_stream, parse_head, sanitize_path};`
+   Keep the existing `pub use bootfile::...` and `pub use content_type::...` lines.
+3. **`bootfile.rs`.** `use crate::sandbox::{...}` becomes `use httpkit::{PathError, SafePath, sanitize_path}` (whatever it names
+   from the old `sandbox` module). No behaviour change.
+4. **`content_type.rs`.** `use crate::sandbox::SafePath` becomes `use httpkit::SafePath`. Keep `ContentTypePolicy` and add a function
+   for the hook, for example `pub fn uefi_content_type(path: &SafePath) -> &'static str { content_type_for(path, ContentTypePolicy::Uefi) }`
+   (or a `const fn` method returning a `ContentTypeFn` per policy). A caller that used
+   `Config { content_types: ContentTypePolicy::Uefi, ..Config::default() }` writes `content_types: pxekit_http::uefi_content_type`.
+   **`pxeserve` does not set `content_types` today** (grep: only `Config::default()` in `pxeserve/src/server.rs`), so it needs no change.
+5. **`pxeserve`.** `use pxekit_http::{FileProvider as HttpProvider, SafePath}` (`server/files.rs`) and `use pxekit_http::Session`,
+   `pxekit_http::Config` (`server/http.rs`, `server.rs`) keep working through the re-exports. If you would rather drop the facade, they
+   become `httpkit::...`; that is a rename, not a behaviour change. Add `httpkit` to `pxeserve`'s `Cargo.toml` only in that case.
+6. **Tests.** Delete from `crates/pxekit-http/tests/`: `parser.rs`, `smuggling.rs`, `session.rs`, `range.rs`, `response.rs`,
+   `sandbox.rs`, `fuzz.rs`, `hostile_*.rs`, `common/`, `hostile_common/` (all moved). Keep `boot_url.rs` and
+   re-add `boot_url_name_length_limit_is_inclusive` (from `hostile_sweep.rs`, the `O02` test) next to it. Add a `content_type.rs`
+   test for the UEFI labels (the old `session.rs::content_type_policy`: `GET /boot/a.efi` gives `application/efi`, `/big.wim`
+   gives `application/octet-stream`, driven through `httpkit::Session` with `content_types: uefi_content_type`).
+7. **Environment variable.** The seeded loops now read `HTTPKIT_FUZZ_ITERATIONS`, not `PXEKIT_FUZZ_ITERATIONS`, in httpkit's tests.
+   `docs/fuzzing.md` and `crates/pxekit-http/README.md` in pxekit mention the old name for the HTTP crate; `pxekit-dhcp` and `pxekit-tftp` still use their own.
+   `docs/fuzzing.md` row `http_request_head` (`pxekit_http::parse_head` with `Limits::default()`) keeps working through the re-export.
+8. **ROADMAP.** pxekit's `http.*` rows cite `crates/pxekit-http/tests/...` paths. After step 6 those tests live in httpkit
+   (`D:\code\httpkit\crates\httpkit	ests\...`), so each row's Test cell changes to name the httpkit tests; the pointer table
+   at the end of this file says which httpkit rows close which. `docs/sweeps/http.md` is the original sweep; httpkit's `docs/evidence.md`
+   records the re-run (77 of 83 mutants killed, the 6 survivors being the original's equivalent mutants).
+9. **README.** `crates/pxekit-http/README.md` keeps the Boot URL row, the UEFI section and the sources it cites; the other rows move to httpkit's README.
+
+### Verifying the switchover
+
+In `D:\code\pxekit`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo doc --no-deps`
+must pass, and `pxeserve`'s `tests/simclient.rs`, `server_loopback.rs` and the HTTP tests must give the same bytes as before (they
+drive the same `Session`). If anything differs, the difference is in step 2 to 5, not in the moved code: it is byte-identical apart
+from `Config::content_types`, and httpkit's whole suite and mutation re-run pass.
+
+---
+
 Written 2026-12-05 against `D:\code\pxekit`, branch `http`, commit `0eede5c`, read through the worktree
 `D:\temp\claude\pxe-http` (read only). That crate is still in development; **re-read it before acting on any line below**,
 because the module list and the numbers are as of that commit. Nothing here edits `pxekit` or `pxekit-http`.

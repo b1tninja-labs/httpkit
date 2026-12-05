@@ -1,4 +1,25 @@
-//! httpkit: a Rust crate
+//! httpkit: a sans-I/O HTTP/1.1 server core.
+//!
+//! Nothing here touches a socket, a clock or a file system. A [`Session`] is fed the bytes a
+//! connection received and yields the bytes to send; files come from a [`FileProvider`]. It parses
+//! request heads strictly (request smuggling and header-size limits are first-class), answers
+//! `GET` and `HEAD` with `Content-Length`, a single byte range and persistent connections, and maps
+//! request targets through a path sandbox. See `PLAN.md` for scope, `README.md` for the behaviours
+//! and limits, and `ROADMAP.md` for the obligation matrix.
+
+pub mod provider;
+pub mod range;
+pub mod request;
+pub mod response;
+pub mod sandbox;
+pub mod session;
+
+pub use provider::{FileProvider, MemoryFiles};
+pub use range::{RangeOutcome, evaluate_range};
+pub use request::{Authority, Host, Limits, Method, ParseError, Request, Version, parse_head};
+pub use response::{ResponseError, Status, encode_head};
+pub use sandbox::{PathError, SafePath, sanitize_path};
+pub use session::{Config, ContentTypeFn, Session, octet_stream};
 
 /// The name of this crate, as Cargo knows it.
 #[must_use]

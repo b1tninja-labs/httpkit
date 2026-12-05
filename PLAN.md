@@ -97,6 +97,12 @@ One crate with modules, until owner decision D1 says otherwise. The layout follo
 
 `conn` is the engine; `files` is the first (and only built-in) handler over it. Nothing in `conn` knows what a file is.
 
+**Layout as extracted (2026-12-05).** The first code is the hardened `pxekit-http` core, which has not yet been split along
+the table above. Its modules are `request` (the head parser, `Limits`, `Method`, `Version`, `Authority`), `response`,
+`range`, `sandbox` (the `target` row), `provider` and `session` (`conn` and `files` together: the engine and the static
+layer are one type, `Session`). They keep their names so the downstream switchover is an import change, not a rename; the
+table is the destination, reached when request bodies, chunked output and deadlines are built and `Session` is split.
+
 ## Hostile input
 
 The server is reachable by anything that can open a connection. Every parser takes bytes from the peer and must return an
