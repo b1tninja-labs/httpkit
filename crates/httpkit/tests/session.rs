@@ -353,3 +353,30 @@ fn bare_lf_head_is_refused_without_waiting_for_a_terminator() {
         assert!(closed);
     }
 }
+
+/// `resp.date`: no time, no `Date` (RFC 9110 6.6.1 paragraph 7); with a time, every 2xx, 3xx, 4xx and 5xx
+/// response carries it (paragraph 6), formatted by `format_http_date`.
+#[test]
+fn date_is_sent_only_when_the_caller_supplies_a_time() {
+    let run = |time: Option<u64>, req: &str| {
+        let mut s = Session::new(files(), Config::default());
+        s.set_time(time);
+        s.feed(req.as_bytes());
+        let mut buf = vec![0u8; 8192];
+        let n = s.poll_transmit(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+    let ok = "GET /boot/a.efi HTTP/1.1\r\nHost: h\r\n\r\n";
+    let missing = "GET /nope HTTP/1.1\r\nHost: h\r\n\r\n";
+    let bad = "GET /x HTTP/1.1\r\n\r\n";
+    for req in [ok, missing, bad] {
+        assert!(!run(None, req).contains("\r\nDate:"), "{req}");
+        let r = run(Some(784_111_777), req);
+        assert!(
+            r.contains("\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\n"),
+            "{r}"
+        );
+    }
+    // A time the formatter cannot represent sends no Date.
+    assert!(!run(Some(u64::MAX), ok).contains("\r\nDate:"));
+}

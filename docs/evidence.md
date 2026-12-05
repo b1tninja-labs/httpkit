@@ -55,3 +55,24 @@ A row stays `[open]` when its text asks for something the extracted code does no
 | `res.range.multi`, `res.range.dos`, `res.content-type`, `res.methods` | whole file with 200; a function hook | owner decision D5; `Limits::max_ranges`; the hook is a function pointer |
 | `hostile.truncate`, `hostile.alloc`, `hostile.fuzz`, `hostile.differential`, `hostile.amplify` | prefix, splitting, mutation and size tests exist | the rows name parsers and fixtures that are not built (chunked decoder, every `smug.*` fixture) |
 | `resp.*` (others), `target.dots`, `target.alias`, `target.profile` | the 400/404/405/414/416/431/500/501/505 set | the rest of the row text |
+
+## Later additions (same day)
+
+Four further pieces of work were done by subagents in separate worktrees and merged, each with its own mutation sweep and
+evidence file: the chunked request-body decoder (`docs/evidence-chunked.md`: 85 mutants, 83 killed, 2 equivalent), the
+HTTP-date formatter and chunked response encoder (`docs/evidence-response.md`: 84 mutants, 84 killed), the corpus for the
+remaining smuggling and request-line rows with one code fix (`docs/evidence-rows.md`: 46 mutants, 43 killed, 1 killed by a
+hang, 2 equivalent), and the `httpkit-cli` crate (`serve`, `check`; 47 tests; its containment check and head timeout were each
+broken once). `Session::set_time` makes the `Date` row closable (mutant: `status.code() >= 200` to `>= 400`, killed by
+`date_is_sent_only_when_the_caller_supplies_a_time`).
+
+The decoder is **not yet wired into `Session`**: request bodies are still refused, so `body.cl`, `body.te.*`, `body.stream`,
+`body.refused` and `smug.cl-te` style framing of bodies remain as described above. `resp.chunked` is partly satisfied (the
+encoder exists; no response uses it).
+
+Rows closed after the first table: `body.chunked.ext`, `body.chunked.trailer`, `smug.chunk-size`, `smug.chunk-framing`,
+`hdr.chunk-ext-size`, `hdr.trailer-size`, `hdr.chunk-count`, `smug.cr-only`, `smug.line-start-ws`, `smug.reqline-ws`,
+`smug.no-autocorrect`, `smug.host-dup`, `smug.version-forms`, `smug.method-forms`, `smug.leftover`, `msg.reqline`,
+`msg.version`, `msg.target.forms` (its `res.options` alternative is not built), `hdr.reqline` (its text was narrowed to what
+the code does: 501 only when the method alone exceeds the limit), `resp.date`. `msg.method` stays open: its known-method set
+comes from `src.iana`.

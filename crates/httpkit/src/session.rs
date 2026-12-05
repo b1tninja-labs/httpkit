@@ -13,6 +13,7 @@
 
 use std::io;
 
+use crate::date::format_http_date;
 use crate::provider::FileProvider;
 use crate::range::{RangeOutcome, evaluate_range};
 use crate::request::{
@@ -66,6 +67,7 @@ pub struct Session<P> {
     body: Option<Body>,
     close_after: bool,
     closed: bool,
+    now: Option<u64>,
 }
 
 impl<P: FileProvider> Session<P> {
@@ -82,7 +84,18 @@ impl<P: FileProvider> Session<P> {
             body: None,
             close_after: false,
             closed: false,
+            now: None,
         }
+    }
+
+    /// Sets the time, as seconds since the Unix epoch, that the next responses are stamped with.
+    ///
+    /// The core has no clock, so it never reads one (RFC 9110 section 6.6.1 paragraph 7: an origin server
+    /// without a clock MUST NOT generate `Date`). With `Some(t)` it sends `Date` on every `2xx`, `3xx` and
+    /// `4xx` response, as paragraph 6 requires of a server with a clock; it also sends it on `5xx`, which the
+    /// same paragraph allows. With `None` (the default) or a time past year 9999 it sends none.
+    pub fn set_time(&mut self, unix_secs: Option<u64>) {
+        self.now = unix_secs;
     }
 
     fn sending(&self) -> bool {
@@ -212,6 +225,14 @@ impl<P: FileProvider> Session<P> {
         let mut all: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
         if close {
             all.push(("Connection", "close"));
+        }
+        let date = self
+            .now
+            .and_then(|t| format_http_date(t).ok())
+            .filter(|_| status.code() >= 200);
+        let date_text = date.as_ref().and_then(|d| std::str::from_utf8(d).ok());
+        if let Some(d) = date_text {
+            all.push(("Date", d));
         }
         let head = encode_head(status, &all).unwrap_or_else(|_| {
             // Unreachable by construction (all values are generated here); fail closed.

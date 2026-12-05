@@ -12,8 +12,14 @@ First usable version: the sans-I/O HTTP/1.1 server core extracted from `pxekit-h
   responses in order, bounded input buffering.
 - Path sandbox (`sanitize_path`) and a `FileProvider` trait; an in-memory provider for tests.
 - A content-type hook (`Config::content_types`, default `application/octet-stream`).
-- 94 tests including hostile-input, fragmentation and seeded fuzz suites; a mutation re-run (77 of 83 mutants killed, the
-  6 survivors equivalent) backs 36 `ROADMAP.md` rows (`docs/evidence.md`).
+- `Session::set_time` (the core has no clock; with a time it sends `Date` on every response). `date`: HTTP-date formatter
+  and strict parser. `chunked`: a resumable chunked request-body decoder with limits (not yet used by `Session`).
+  `chunked_out`: a chunked response encoder (not yet used by `Session`).
+- A request line over the limit is `501` when the method alone is too long and `414` otherwise (was always `414`).
+- `httpkit-cli`, a separate crate with the `httpkit` binary: `serve DIR` (a read-only static file server with timeouts, a
+  connection cap and containment checks) and `check FILE` (what would httpkit answer to this raw request).
+- 205 tests including hostile-input, fragmentation and seeded fuzz suites; a mutation re-run (77 of 83 mutants killed, the
+  6 survivors equivalent) and further per-module sweeps back 56 `ROADMAP.md` rows (`docs/evidence*.md`).
 
-Not done (see `ROADMAP.md`): request bodies and chunked decoding, `Date`, deadlines as data, conditional requests,
+Not done (see `ROADMAP.md`): request bodies (the decoder exists but `Session` still refuses bodies), deadlines as data, conditional requests,
 multiple ranges, TLS (a sibling's job). Request bodies are refused, not read.

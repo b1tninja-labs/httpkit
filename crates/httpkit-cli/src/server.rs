@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use httpkit::{Config, Session};
 
@@ -257,6 +258,13 @@ fn serve_connection(
             Ok(0) => return,
             Ok(n) => {
                 head_started.get_or_insert_with(Instant::now);
+                // The library has no clock; this is where the program supplies one (`Date`, RFC 9110 6.6.1).
+                session.set_time(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs()),
+                );
                 let mut writer = &stream;
                 let result =
                     tap::feed_all(&mut session, &rbuf[..n], &mut obuf, &mut tap, &mut |b| {

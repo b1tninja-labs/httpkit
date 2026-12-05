@@ -22,6 +22,19 @@ fn get_serves_a_file() {
 }
 
 #[test]
+fn responses_carry_a_date_header_from_the_programs_clock() {
+    let dir = fixture_dir();
+    let srv = start(dir.path(), |_| {});
+    for path in ["/hello.txt", "/missing.txt"] {
+        let r = srv.client().get(path);
+        let date = r.header("date").expect("Date header");
+        // IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT` is 29 octets and ends in GMT.
+        assert_eq!(date.len(), 29, "{date}");
+        assert!(date.ends_with(" GMT"), "{date}");
+    }
+}
+
+#[test]
 fn get_serves_a_file_larger_than_every_buffer_intact() {
     let dir = fixture_dir();
     let srv = start(dir.path(), |_| {});

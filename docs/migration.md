@@ -19,6 +19,22 @@ It split cleanly: the only code change in the moved modules is `Config::content_
 labels); in httpkit it is a plain function `fn(&SafePath) -> &'static str` (`httpkit::ContentTypeFn`, default
 `httpkit::octet_stream`), so `Config` stays `Copy` and `Default`. Nothing else in the moved code knows about UEFI.
 
+### Behaviour differences from `pxekit-http` on `main` (read before the switchover)
+
+The moved code is byte-identical to `pxekit-http` `main` (085c63e) apart from `Config::content_types`; httpkit has since gained:
+
+1. **A request line over the limit whose first `limit+1` octets hold no SP and are all token characters is `501`, not `414`**
+   (RFC 9112 section 3 paragraph 4: SHOULD 501 for a method longer than any implemented, MUST 414 for a too-long target).
+   Any other over-limit line is still `414`. Two pxekit tests pinned 414 for an endless run of `a`
+   (`hostile_limits.rs::a_big_feed_takes_only_the_cap_and_an_oversize_head_is_refused_once`,
+   `session.rs::oversize_heads_get_414_and_431_and_unterminated_input_is_bounded`); they now expect 501 in httpkit. A pxekit
+   test or doc that quotes "414 for a long request line" needs the same caveat.
+2. **`Session::set_time(Option<u64>)`**: a program may supply Unix seconds; every response then carries `Date`. Not calling
+   it keeps today's behaviour (no `Date`). `pxeserve` may call it with the system clock; nothing requires it.
+3. New unwired modules `chunked`, `chunked_out`, `date`, and a CLI crate `httpkit-cli` (binary `httpkit`: `serve`, `check`).
+
+Since that commit, httpkit has 205 tests (not 94).
+
 ### What `pxekit` must change
 
 1. **Dependency.** In `crates/pxekit-http/Cargo.toml` add `httpkit = { path = "../../../httpkit" }` (that is `D:\code\httpkit`

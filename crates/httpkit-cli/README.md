@@ -4,7 +4,7 @@ The command-line front end of [`httpkit`](../httpkit), the sans-I/O HTTP/1.1 ser
 clock or file system; this crate owns all three. Std only, no dependencies, no `unsafe`, hand-rolled argument parsing.
 
 **Not for production.** This is a debugging and demo tool: plain HTTP only (no TLS), blocking sockets with one thread
-per connection, no access control, no `Date` or `Server` header, no conditional requests, no compression, no
+per connection, no access control, a `Date` header from the system clock but no `Server` header, no conditional requests, no compression, no
 directory listing. Do not put it on the internet, and do not serve a directory that untrusted users can write to
 (see "Containment"). `publish = false`; nothing here is on crates.io.
 
