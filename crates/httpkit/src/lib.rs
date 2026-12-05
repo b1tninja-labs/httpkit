@@ -7,6 +7,7 @@
 //! request targets through a path sandbox. See `PLAN.md` for scope, `README.md` for the behaviours
 //! and limits, and `ROADMAP.md` for the obligation matrix.
 
+pub mod chunked;
 pub mod chunked_out;
 pub mod date;
 pub mod provider;
@@ -16,6 +17,7 @@ pub mod response;
 pub mod sandbox;
 pub mod session;
 
+pub use chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress, TrailerField};
 pub use chunked_out::{Framing, encode_chunk, encode_last_chunk, framing_for_unknown_length};
 pub use date::{
     DateError, HTTP_DATE_LEN, MAX_HTTP_DATE_SECS, format_http_date, parse_http_date,
