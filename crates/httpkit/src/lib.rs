@@ -7,6 +7,7 @@
 //! request targets through a path sandbox. See `PLAN.md` for scope, `README.md` for the behaviours
 //! and limits, and `ROADMAP.md` for the obligation matrix.
 
+pub mod chunked;
 pub mod provider;
 pub mod range;
 pub mod request;
@@ -14,6 +15,7 @@ pub mod response;
 pub mod sandbox;
 pub mod session;
 
+pub use chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress, TrailerField};
 pub use provider::{FileProvider, MemoryFiles};
 pub use range::{RangeOutcome, evaluate_range};
 pub use request::{Authority, Host, Limits, Method, ParseError, Request, Version, parse_head};
