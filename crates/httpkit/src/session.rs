@@ -15,7 +15,9 @@ use std::io;
 
 use crate::provider::FileProvider;
 use crate::range::{RangeOutcome, evaluate_range};
-use crate::request::{Limits, Method, ParseError, Request, Version, parse_head};
+use crate::request::{
+    Limits, Method, ParseError, Request, Version, overlong_request_line, parse_head,
+};
 use crate::response::{Status, encode_head};
 use crate::sandbox::{SafePath, sanitize_path};
 
@@ -150,7 +152,8 @@ impl<P: FileProvider> Session<P> {
                 .position(|&b| b == b'\n')
                 .map_or(self.inbuf.len(), |i| i.saturating_sub(1));
             if line_len > l.max_request_line {
-                self.fail(ParseError::RequestLineTooLong);
+                let err = overlong_request_line(&self.inbuf[..line_len], l.max_request_line);
+                self.fail(err);
             } else if self.inbuf.len() > l.max_head {
                 self.fail(ParseError::HeadTooLarge);
             }

@@ -127,7 +127,9 @@ fn a_big_feed_takes_only_the_cap_and_an_oversize_head_is_refused_once() {
     let junk = vec![b'a'; 1 << 20];
     let n = s.feed(&junk);
     assert!(n <= 257, "took {n}");
-    assert_eq!(statuses(&drain(&mut s)), [414]);
+    // An endless run of token octets with no SP is a method longer than the line limit: 501
+    // (RFC 9112 section 3 paragraph 4), no longer 414 (see `hostile_rows.rs`).
+    assert_eq!(statuses(&drain(&mut s)), [501]);
     // Once refused, further input is swallowed and counted taken, never buffered or answered.
     assert_eq!(s.feed(&junk), junk.len());
     assert!(!s.has_output());

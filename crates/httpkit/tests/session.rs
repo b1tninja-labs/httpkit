@@ -156,7 +156,7 @@ fn oversize_heads_get_414_and_431_and_unterminated_input_is_bounded() {
     assert!(fed <= 16 * 1024 + 1024, "fed {fed}");
     let mut buf = [0u8; 4096];
     let n = s.poll_transmit(&mut buf).unwrap();
-    assert!(buf[..n].starts_with(b"HTTP/1.1 414") || buf[..n].starts_with(b"HTTP/1.1 431"));
+    assert!(buf[..n].starts_with(b"HTTP/1.1 501") || buf[..n].starts_with(b"HTTP/1.1 431"));
     let cfg = Config {
         limits: Limits {
             max_head: 100,

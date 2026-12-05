@@ -186,6 +186,20 @@ fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
+/// The refusal for a request line longer than `limit` (the caller has checked that it is). If the
+/// first `limit + 1` octets hold no SP and are all `tchar`, the method itself is the long part and
+/// the answer is 501 (RFC 9112 section 3, paragraph 4: a method longer than any the server
+/// implements SHOULD be 501); otherwise the target is, and the answer is 414 (same paragraph, MUST).
+/// Only the first `limit + 1` octets are read, so the answer cannot depend on how the line arrived.
+pub(crate) fn overlong_request_line(line: &[u8], limit: usize) -> ParseError {
+    let probe = &line[..line.len().min(limit.saturating_add(1))];
+    if probe.iter().all(|&b| is_tchar(b)) {
+        ParseError::MethodNotImplemented
+    } else {
+        ParseError::RequestLineTooLong
+    }
+}
+
 fn is_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(is_tchar)
 }
@@ -451,7 +465,10 @@ pub fn parse_head(head: &[u8], limits: &Limits) -> Result<Request, ParseError> {
         .position(|w| w == b"\r\n")
         .unwrap_or(head.len());
     if first_line > limits.max_request_line {
-        return Err(ParseError::RequestLineTooLong);
+        return Err(overlong_request_line(
+            &head[..first_line],
+            limits.max_request_line,
+        ));
     }
     if head.len() > limits.max_head {
         return Err(ParseError::HeadTooLarge);
