@@ -49,7 +49,7 @@ labels); in httpkit it is a plain function `fn(&SafePath) -> &'static str` (`htt
    `docs/fuzzing.md` and `crates/pxekit-http/README.md` in pxekit mention the old name for the HTTP crate; `pxekit-dhcp` and `pxekit-tftp` still use their own.
    `docs/fuzzing.md` row `http_request_head` (`pxekit_http::parse_head` with `Limits::default()`) keeps working through the re-export.
 8. **ROADMAP.** pxekit's `http.*` rows cite `crates/pxekit-http/tests/...` paths. After step 6 those tests live in httpkit
-   (`D:\code\httpkit\crates\httpkit	ests\...`), so each row's Test cell changes to name the httpkit tests; the pointer table
+   (`D:\code\httpkit\crates\httpkit\tests\...`), so each row's Test cell changes to name the httpkit tests; the pointer table
    at the end of this file says which httpkit rows close which. `docs/sweeps/http.md` is the original sweep; httpkit's `docs/evidence.md`
    records the re-run (77 of 83 mutants killed, the 6 survivors being the original's equivalent mutants).
 9. **README.** `crates/pxekit-http/README.md` keeps the Boot URL row, the UEFI section and the sources it cites; the other rows move to httpkit's README.
