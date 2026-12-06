@@ -21,5 +21,8 @@ First usable version: the sans-I/O HTTP/1.1 server core extracted from `pxekit-h
 - 205 tests including hostile-input, fragmentation and seeded fuzz suites; a mutation re-run (77 of 83 mutants killed, the
   6 survivors equivalent) and further per-module sweeps back 56 `ROADMAP.md` rows (`docs/evidence*.md`).
 
+Known conformance gap: received preconditions (`If-None-Match` and the others) are ignored; RFC 9110 13.2.1 says an origin server
+MUST evaluate them, so this is planned for 0.2 (`ROADMAP.md`, D6).
+
 Not done (see `ROADMAP.md`): request bodies (the decoder exists but `Session` still refuses bodies), deadlines as data, conditional requests,
 multiple ranges, TLS (a sibling's job). Request bodies are refused, not read.

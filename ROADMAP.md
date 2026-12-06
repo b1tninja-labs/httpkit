@@ -183,6 +183,29 @@ The module for each row is the one `PLAN.md` names: `message` for `msg.*` and th
 
 ## Owner decisions
 
+**Decided provisionally on 2026-12-05 by the building session, after reading the RFC text named in each line; none of these
+is the owner's word, and each can be overturned.** D1, D9, D11 and D14 are the owner's call in any case; the rest are
+the positions the code and the docs now take.
+
+| Decision | Taken | Basis |
+|---|---|---|
+| D1 crate shape | One library crate `httpkit` plus a separate `httpkit-cli`; no `httpkit-files` split yet; no consumer preset in httpkit (the UEFI preset lives in `pxekit-http`) | the extraction split cleanly with `Config::content_types` as the only seam |
+| D2 oversize head | `414` for the request line (`501` when the method alone is too long), `431` for field lines and the field section; pxekit's `http.status` row changes to match | RFC 6585 5 allows `431` for one field or the whole set; RFC 9110 5.4 paragraph 2 requires only "an appropriate 4xx"; RFC 9112 3 paragraph 4 for 414 and 501 |
+| D3 bare LF | refuse | RFC 9112 2.2 paragraph 3 permits recognising it and does not require it; repair is where implementations disagree |
+| D4 request bodies | frame and stream (the decoder exists); the static layer and the UEFI preset refuse them; wiring the decoder into `Session` is the next work (`body.*`) | RFC 9112 6.1 paragraph 4 and 7.1 paragraph 4: a recipient MUST be able to parse chunked; 9.3 paragraph 7: read the body or close |
+| D5 multiple ranges | the whole file with `200`; no `multipart/byteranges` | RFC 9110 14.2 paragraph 3 (a server MAY ignore `Range`), paragraph 6 and 17.15 (overlapping or many small ranges are a DoS shape) |
+| D6 conditional requests | **build in 0.2**: the provider gains optional validators (`Last-Modified`, a weak `ETag`), then `If-None-Match`, `If-Modified-Since`, `If-Match`, `If-Unmodified-Since`, `If-Range` in the order of RFC 9110 13.2.2 paragraph 3 | **Finding:** RFC 9110 13.2.1 paragraph 1 says an origin server MUST evaluate received preconditions (after its normal checks), so ignoring them, as 0.1 does, is a known conformance gap, not a design choice; README and CHANGELOG say so. It is harmless for a server that sends no validators, which 0.1 does not |
+| D7 `Date` | the program supplies the time (`Session::set_time`); built | RFC 9110 6.6.1 paragraphs 6 and 7: a server with a clock MUST send it, one without MUST NOT |
+| D8 `OPTIONS` | answer `OPTIONS *` and `OPTIONS /path` with `200`, `Allow` and `Content-Length: 0` in 0.2; `405` with `Allow` in 0.1 | RFC 9110 9.3.7 paragraphs 2 to 4: `*` is a ping, a successful answer SHOULD carry `Allow`; 13.2.1 paragraph 2 says preconditions are ignored for `OPTIONS` |
+| D9 dependency mechanism | a path dependency `../../../httpkit` from `pxekit-http`, with CI checking both repositories out side by side, until httpkit is on crates.io; then a version dependency | the portfolio's siblings do the same; **the owner decides** |
+| D10 HTTP/1.0 | serve it (as `pxekit-http` does); keep-alive only when asked, answered `Connection: keep-alive`; the response says `HTTP/1.1` | RFC 9112 9.3 paragraph 3; appendix C.2.2 paragraph 2 notes faulty HTTP/1.0 keep-alive implementations, which is why it is never assumed; RFC 9110 15.6.6 reserves 505 for an unsupported major version, so `HTTP/1.2` is answered `505` by this crate's choice |
+| D11 portfolio registration | not done; the owner's file | |
+| D12 response reader in tests | yes, in `tests/common` (`parse_responses`), not exported | already in use |
+| D13 TLS glue | none in httpkit | `PLAN.md`; RFC 9112 9.7 |
+| D14 outside corpus | only URLs and hashes may be committed, never third-party test files, until the owner confirms the licence terms of each source; `src.corpus` stays `[open]` | |
+| D15 other consumers | not designed for; nothing in the engine prevents a tunnel hand-off later | MS-TSGU and MS-RPCH are not a planned consumer (no owner word) |
+
+
 - **D1, crate shape and name.** `PLAN.md` proposes one crate `httpkit` with the modules above, `publish = false`, and a
   consumer preset kept out of it. Alternative: split the framing core (`httpkit`) from the static layer (`httpkit-files`) so
   a program that wants only framing does not compile the provider. Confirm, and confirm the name check on crates.io before
