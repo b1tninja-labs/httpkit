@@ -29,6 +29,21 @@ its CR and its LF (`docs/evidence-hostile.md`, `hostile.differential`). `parse_h
 | `max_trailer_fields` | 32 | Most trailer field lines. | `TrailerTooManyFields` |
 | `max_chunk_overhead` | 262144 | Most octets in the body that are not chunk data. | `OverheadExceeded` |
 
+## `ClientLimits` (`client::ClientConnection`)
+
+Limits on what a server may send. At and one over are tested in `crates/httpkit/tests/hostile_client.rs`.
+
+| Field | Default | Meaning | Error, one over |
+|---|---|---|---|
+| `max_head` | 16384 | Largest response head in octets: status line, field lines and the final empty line. Each interim response is a head of its own. | `HeadTooLarge` |
+| `max_fields` | 64 | Most field lines in one head. | `TooManyFields` |
+| `max_body` | 65536 | Largest body in octets, however framed. A `Content-Length` over it is refused with the head. | `BodyTooLarge` |
+| `max_interim` | 8 | Most `1xx` responses before the final one. | `TooManyInterim` |
+| `chunked` | `ChunkedLimits::default()` | Bounds on chunked framing, as in the table above, except that its `max_body` is replaced by `max_body` here. | `Chunked(..)` |
+
+A chunked body of very small chunks can reach `max_chunk_overhead` before `max_body`: one-octet chunks cost five framing
+octets each, so the default 262144 allows about 52000 of them.
+
 ## Sandbox constants (`sanitize_path`)
 
 Not configurable. A path over one of them is 400.
@@ -43,7 +58,8 @@ Not configurable. A path over one of them is 400.
 
 | Numeral | Width | Past the width |
 |---|---|---|
-| `Content-Length` | `u64` | a value over 64 bits is refused; by default any non-zero value is 400, under `BodyPolicy::Drain` it is bounded by `ChunkedLimits::max_body` |
+| `Content-Length` in a response | `u64` | over `ClientLimits::max_body`, so `BodyTooLarge` |
+| `Content-Length` in a request | `u64` | a value over 64 bits is refused; by default any non-zero value is 400, under `BodyPolicy::Drain` it is bounded by `ChunkedLimits::max_body` |
 | chunk size | `u64` | `ChunkSizeOverflow` |
 | port in `Host` or in an absolute-form target | `u16`, at most five digits | `BadHost` (400) |
 | range position and suffix length | `u64` | saturates: a first position is then unsatisfiable, a last position or suffix means the whole file |

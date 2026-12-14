@@ -11,6 +11,7 @@ use std::path::Path;
 
 use hostile_common::{run_one_shot, statuses};
 use hostile_shared_corpus::{head_of, head_with_fields, request_line_of};
+use httpkit::client::ClientLimits;
 use httpkit::sandbox::{MAX_PATH_LEN, MAX_SEGMENT_LEN, MAX_SEGMENTS};
 use httpkit::{
     ChunkedDecoder, ChunkedError, ChunkedLimits, Limits, ParseError, PathError, Progress,
@@ -233,4 +234,39 @@ fn hostile_limits_every_field_and_default_is_listed_in_docs() {
         let row = format!("| `{constant}` | {value} |");
         assert!(doc.contains(&row), "no row starting {row}");
     }
+}
+
+#[test]
+fn hostile_limits_every_client_field_and_default_is_listed_in_docs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if !root.join("crates/httpkit").is_dir() {
+        return;
+    }
+    let doc = std::fs::read_to_string(root.join("docs/limits.md")).expect("docs/limits.md");
+    let section = doc
+        .split("\n## ")
+        .find(|s| s.starts_with("`ClientLimits`"))
+        .expect("a section for ClientLimits");
+    // Destructured so that a new field fails to compile until it is listed here.
+    let ClientLimits {
+        max_head,
+        max_fields,
+        max_body,
+        max_interim,
+        chunked,
+    } = ClientLimits::default();
+    assert_eq!(chunked, ChunkedLimits::default());
+    let rows = [
+        ("max_head", max_head.to_string()),
+        ("max_fields", max_fields.to_string()),
+        ("max_body", max_body.to_string()),
+        ("max_interim", max_interim.to_string()),
+        ("chunked", "`ChunkedLimits::default()`".to_owned()),
+    ];
+    for (field, value) in &rows {
+        let row = format!("| `{field}` | {value} |");
+        assert!(section.contains(&row), "no row starting {row}");
+    }
+    let listed = section.lines().filter(|l| l.starts_with("| `")).count();
+    assert_eq!(listed, rows.len(), "rows for fields that do not exist");
 }

@@ -55,8 +55,10 @@ The specification is RFC 9110 (semantics), RFC 9112 (HTTP/1.1) and, for targets,
 
 ## What is deliberately not built
 
-- **No client side.** No request generation, no response parser in the public API, no connection pool, no redirect
-  following. A response reader may exist in `tests/` to check output (owner decision D12); it is not exported.
+- **No general-purpose client.** Changed on 2026-12-13 at the owner's request: this bullet used to read "No client side".
+  `client` is now a sans-I/O HTTP/1.1 client connection, one request at a time over a transport the caller supplies, built
+  first for DNS over HTTPS (RFC 8484). Still not built: a connection pool, redirect following, pipelining, proxy requests,
+  `CONNECT`, upgrades, retries, cookies and authentication. The test reader of owner decision D12 stays unexported.
 - **No HTTP/2 and no HTTP/3.** RFC 9113 and RFC 9114 are current documents that this crate does not implement. They need
   HPACK or QPACK, stream multiplexing and, for HTTP/3, QUIC; none of that belongs in an HTTP/1.1 framing core. A caller that
   wants them builds a sibling.

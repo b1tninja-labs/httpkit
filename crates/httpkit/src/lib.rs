@@ -1,4 +1,4 @@
-//! httpkit: a sans-I/O HTTP/1.1 server core.
+//! httpkit: a sans-I/O HTTP/1.1 server core, with a small client in [`client`].
 //!
 //! Nothing here touches a socket, a clock or a file system. A [`Session`] is fed the bytes a
 //! connection received and yields the bytes to send; files come from a [`FileProvider`]. It parses
@@ -11,6 +11,7 @@
 pub mod body;
 pub mod chunked;
 pub mod chunked_out;
+pub mod client;
 pub mod cond;
 pub mod date;
 pub mod provider;

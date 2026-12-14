@@ -1,6 +1,6 @@
 # httpkit
 
-A sans-I/O HTTP/1.1 **server** core in Rust. Std only, no dependencies, no `unsafe`. It parses request heads,
+A sans-I/O HTTP/1.1 **server** core in Rust, with a small [client](#client). Std only, no dependencies, no `unsafe`. It parses request heads,
 decides the response and produces the bytes; it owns no socket, no clock and no file system. Files come from a
 `FileProvider`; the caller moves bytes. Extracted from `pxekit-http` (UEFI HTTP Boot); the UEFI-specific parts
 (boot-URL composition for DHCP options 67 and 59, the UEFI content-type labels) stay in pxekit.
@@ -46,6 +46,40 @@ time.
 | Conditional requests | `FileProvider::file_info` may give an `ETag` and a modification time; `If-Match`, `If-Unmodified-Since`, `If-None-Match`, `If-Modified-Since` and `If-Range` are then evaluated in the order of RFC 9110 13.2.2, giving 304 or 412, and 200 and 206 carry the validators. The default provider method gives none, and preconditions are still evaluated: `If-Match: "x"` is 412 and `If-None-Match: *` is 304 |
 | Content-Type | `application/octet-stream` for everything by default. `Config::content_types` is a plain function `fn(&SafePath) -> &'static str`, so a caller supplies its own labelling (no extension table is built in). |
 | Sandbox | `sanitize_path` is a pure function over the raw path: split on the raw `/` first, then decode each segment once. Refused: no leading `/`, `//`, trailing `/`, `.`/`..`/all-dot segments (also `%2e`), `%2f`, `%5c`, backslash, NUL (literal or `%00`), decoded `%` (double encoding), bad escapes, controls, non-ASCII, `:` (drive letters, NTFS streams), `<>"\|?*`, leading/trailing space, trailing dot, Windows device names with or without extension (`CON PRN AUX NUL COM0-9 LPT0-9 CONIN$ CONOUT$ CLOCK$`), over 2048 bytes, over 32 segments, segments over 255. Filenames containing a literal `%` cannot be served. A provider must still check containment of what it opens. |
+
+## Client
+
+`httpkit::client` is an HTTP/1.1 client connection with the same shape as the server: it moves no bytes itself. One
+request is outstanding at a time. The first use is DNS over HTTPS (RFC 8484) over a TLS stream the caller supplies.
+
+```text
+let mut connection = ClientConnection::new(ClientLimits::default());
+let response = client::exchange(&mut connection, &mut tls_stream, &RequestSpec {
+    method: "POST",
+    target: "/dns-query",
+    host: "dns.example.net",
+    headers: &[("Accept", "application/dns-message"), ("Content-Type", "application/dns-message")],
+    body: &query,
+})?;                                    // response.status, response.header("content-type"), response.body
+if !connection.is_reusable() { /* close the stream */ }
+```
+
+Without a blocking stream, drive it by hand: `send_request`, `poll_transmit` until it returns 0, `feed` what arrives,
+`finish` when the server closes, `poll_response`.
+
+| Area | Behaviour |
+| --- | --- |
+| Request | The client writes `Host`, and `Content-Length` when there is content or the method is `POST`, `PUT` or `PATCH`. Targets are origin-form, or `*` with `OPTIONS`. Refused before anything is queued: a non-token method or field name, `CONNECT`, whitespace or controls in the target or host, controls or non-ASCII in a value, and the caller fields `Host`, `Content-Length`, `Transfer-Encoding`, `TE`, `Upgrade` or a `Connection` other than `close`. |
+| Framing | RFC 9112 6.3: none for `HEAD`, `1xx`, `204`, `304`; chunked; `Content-Length` (repeats must agree); otherwise to the close. `Transfer-Encoding` with `Content-Length` or on HTTP/1.0 is an error. A response cut short is an error, never a short body. Codings other than a final `chunked` are not undone. |
+| Interim | `1xx` responses are dropped, at most 8 by default; `101` is an error. |
+| Matching | Bytes that arrive when no response is due are an error: before the request head has been written out, or after the response. |
+| Strictness | CRLF only, no whitespace before the colon, and no obs-fold (RFC 9112 5.2 asks a user agent to unfold it: refusing is a deliberate departure). |
+| Reuse | `is_reusable` is false after `close` from either side, HTTP/1.0 without `keep-alive`, a close-delimited body, `finish`, unsent content, or any error in a response. |
+| Limits | `ClientLimits` (`docs/limits.md`): 16 KiB head, 64 fields, 65536 octets of content, 8 interim responses. |
+| Not built | TLS, timeouts, pipelining, redirects, retries, a connection pool, proxy requests, trailers (read and dropped), content decoding. |
+
+Over TLS, the stream must report an incomplete close as an error and not as end of file (RFC 9112 9.8), or a
+close-delimited body could be cut short unnoticed.
 
 ## Sources
 
