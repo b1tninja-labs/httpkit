@@ -1,6 +1,6 @@
 //! The head half of `hdr.buffer`: what `feed` accepts is bounded by `max_head + 1`, both while a
-//! head is incomplete and while a response waits to be drained. The body half of the row cannot
-//! be tested: the session reads no request body (`docs/evidence-hostile.md`).
+//! head is incomplete and while a response waits to be drained. The body half of the row is in
+//! `conn_buffer.rs`.
 #![allow(missing_docs)]
 
 mod hostile_common;

@@ -18,6 +18,13 @@
   followed by a bare LF was `400` or `414` depending on the cut.
 - `MemoryFiles` uses a `BTreeMap` (no randomly seeded hasher).
 - `cond` module; `docs/limits.md`.
+- Time limits and staged close as data: `Timeouts`, `Deadline`, `DeadlineKind`, `CloseStage`, `CloseReason`, and
+  `Session::{set_timeouts, on_time, next_deadline, close_stage, close_reason, peer_closed, set_body_window}`. Nothing
+  changes for a caller that does not call them.
+- **Behaviour change:** a connection whose first octet is 22 (a TLS handshake record) is closed without a response
+  (0.1.0 answered `400` once it saw a line end).
+- `httpkit serve` takes its timeouts from the library: a head timeout now answers `408` before closing, a client that closes
+  its side in the middle of a request is answered `400`, and every close after a response is staged.
 
 ## 0.1.0 (2026-12-05)
 

@@ -14,6 +14,7 @@ pub mod chunked_out;
 pub mod client;
 pub mod cond;
 pub mod date;
+pub mod lifecycle;
 pub mod provider;
 pub mod range;
 pub mod request;
@@ -29,6 +30,7 @@ pub use date::{
     DateError, HTTP_DATE_LEN, MAX_HTTP_DATE_SECS, format_http_date, parse_http_date,
     write_http_date,
 };
+pub use lifecycle::{CloseReason, CloseStage, Deadline, DeadlineKind, Timeouts};
 pub use provider::{FileInfo, FileProvider, MemoryFiles};
 pub use range::{RangeOutcome, evaluate_range};
 pub use request::{Authority, Host, Limits, Method, ParseError, Request, Version, parse_head};

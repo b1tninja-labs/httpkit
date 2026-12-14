@@ -4,15 +4,13 @@
 //! take fewer bytes than offered (drain, then feed the rest), `poll_transmit` failing means drop
 //! the connection, and `should_close` means shut down.
 //!
-//! Time is this module's job. Reads wake every few tens of milliseconds to check three limits:
-//! the head timeout (measured from the first byte of a request that has not been answered yet),
-//! the idle timeout (measured from the end of the last response, or from accept) and the
-//! server's stop flag. Expiry closes the connection without a response: the session has no way
-//! to inject a 408, and writing one around it could interleave with its output.
-//!
-//! A pipelined request whose head is only partly buffered when a response finishes is covered by
-//! the idle timeout until its next byte arrives and by the head timeout after that, so one
-//! such connection can live for at most idle plus head timeout without progress.
+//! Time is this module's job, the decisions about it are the library's. Reads wake every few tens
+//! of milliseconds to tell the session the time and to check the server's stop flag. A head not
+//! complete within the head timeout is answered `408` and closed; a connection silent for the idle
+//! timeout is closed without a response. Closing is staged (RFC 9112 section 9.6 paragraph 10): the
+//! write side is shut down, then input is read and dropped until the peer closes, or for half a
+//! second or the library's byte bound. A blocked write is ended by the socket's write timeout,
+//! which is the idle timeout.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -24,7 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use httpkit::{Config, Session};
+use httpkit::{CloseReason, CloseStage, Config, Session, Timeouts};
 
 use crate::provider::{DirProvider, canonical_root};
 use crate::tap::{self, Tap};
@@ -140,7 +138,7 @@ impl Server {
         let (tx, rx) = mpsc::channel::<String>();
         let mut threads: Vec<JoinHandle<()>> = Vec::new();
         let mut result = Ok(());
-        let timeouts = Timeouts::new(&self.opts);
+        let limits = Limits::new(&self.opts);
         loop {
             while let Ok(line) = rx.try_recv() {
                 if result.is_ok() {
@@ -173,7 +171,7 @@ impl Server {
                     threads.push(thread::spawn(move || {
                         let _guard = guard;
                         let _ = stream.set_nonblocking(false);
-                        serve_connection(stream, peer, root, timeouts, &stop, log_tx.as_ref());
+                        serve_connection(stream, peer, root, limits, &stop, log_tx.as_ref());
                     }));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -197,22 +195,31 @@ impl Server {
     }
 }
 
+/// How long is read after the half-close.
+const DRAIN: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone, Copy)]
-struct Timeouts {
-    head: Duration,
-    idle: Duration,
+struct Limits {
+    session: Timeouts,
+    write: Duration,
     tick: Duration,
 }
 
-impl Timeouts {
+impl Limits {
     fn new(o: &ServeOptions) -> Self {
         let tick = Duration::from_millis(50)
             .min(o.head_timeout / 2)
             .min(o.idle_timeout / 2)
             .max(Duration::from_millis(1));
+        let mut session = Timeouts::default();
+        session.head = Some(o.head_timeout);
+        session.idle = Some(o.idle_timeout);
+        session.drain = Some(DRAIN);
+        // The head timeout is the one rule the flags document.
+        session.min_head_rate = 0;
         Self {
-            head: o.head_timeout,
-            idle: o.idle_timeout,
+            session,
+            write: o.idle_timeout,
             tick,
         }
     }
@@ -225,11 +232,24 @@ fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
+/// The log words for a close the session decided on.
+fn why(reason: CloseReason) -> &'static str {
+    match reason {
+        CloseReason::TlsOnPlainPort => "TLS on the plaintext port",
+        CloseReason::IdleTimeout => "idle timeout",
+        CloseReason::HeadTimeout => "head timeout",
+        CloseReason::BodyTimeout => "body timeout",
+        CloseReason::WriteStalled => "write stalled",
+        CloseReason::IncompleteRequest => "incomplete request",
+        _ => "by the session",
+    }
+}
+
 fn serve_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
     root: Arc<PathBuf>,
-    t: Timeouts,
+    l: Limits,
     stop: &StopHandle,
     log: Option<&Sender<String>>,
 ) {
@@ -238,26 +258,56 @@ fn serve_connection(
             let _ = tx.send(msg);
         }
     };
-    if stream.set_read_timeout(Some(t.tick)).is_err()
-        || stream.set_write_timeout(Some(t.idle)).is_err()
+    if stream.set_read_timeout(Some(l.tick)).is_err()
+        || stream.set_write_timeout(Some(l.write)).is_err()
     {
         return;
     }
     let _ = stream.set_nodelay(true);
     let mut session = Session::new(DirProvider::with_root(root), Config::default());
+    session.set_timeouts(l.session);
     let mut tap = Tap::new();
     let mut rbuf = [0u8; 8192];
     let mut obuf = vec![0u8; 16 * 1024];
-    let mut last_activity = Instant::now();
-    let mut head_started: Option<Instant> = None;
-    loop {
-        if stop.stopped() {
-            return;
+    let epoch = Instant::now();
+    let mut half_closed = false;
+    let mut told_why = false;
+    // Set the library's clock first: it has none, so a wait is counted from when it is told.
+    session.on_time(epoch.elapsed());
+    while !stop.stopped() {
+        session.on_time(epoch.elapsed());
+        if !told_why {
+            if let Some(reason) = session.close_reason() {
+                told_why = true;
+                say(format!("{peer} closed: {}", why(reason)));
+            }
+        }
+        // What `on_time` or `peer_closed` queued.
+        if session.has_output() {
+            let mut writer = &stream;
+            let result = tap::drain(&mut session, &mut obuf, &mut tap, &mut |b| {
+                writer.write_all(b)
+            });
+            if !report(result, peer, &say) {
+                return;
+            }
+            continue;
+        }
+        match session.close_stage() {
+            CloseStage::Close => return,
+            CloseStage::HalfClose if !half_closed => {
+                half_closed = true;
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+            _ => {}
         }
         match stream.read(&mut rbuf) {
-            Ok(0) => return,
+            Ok(0) => session.peer_closed(),
+            Ok(n) if half_closed => {
+                session.feed(&rbuf[..n]);
+            }
             Ok(n) => {
-                head_started.get_or_insert_with(Instant::now);
+                session.on_time(epoch.elapsed());
                 // The library has no clock; this is where the program supplies one (`Date`, RFC 9110 6.6.1).
                 session.set_time(
                     SystemTime::now()
@@ -270,56 +320,28 @@ fn serve_connection(
                     tap::feed_all(&mut session, &rbuf[..n], &mut obuf, &mut tap, &mut |b| {
                         writer.write_all(b)
                     });
-                match result {
-                    Ok(done) => {
-                        if !done.is_empty() {
-                            head_started = None;
-                            last_activity = Instant::now();
-                        }
-                        for r in done {
-                            say(format!("{peer} {} {} {}", r.method, r.target, r.status));
-                        }
-                    }
-                    Err(e) => {
-                        say(format!("{peer} connection dropped: {:?}", e.kind()));
-                        return;
-                    }
-                }
-                if session.should_close() {
-                    linger_close(&stream);
+                if !report(result, peer, &say) {
                     return;
                 }
             }
             Err(e) if is_timeout(&e) => {}
             Err(_) => return,
         }
-        let now = Instant::now();
-        if let Some(h) = head_started {
-            if now.duration_since(h) >= t.head {
-                say(format!("{peer} closed: head timeout"));
-                return;
-            }
-        } else if now.duration_since(last_activity) >= t.idle {
-            say(format!("{peer} closed: idle timeout"));
-            return;
-        }
     }
 }
 
-/// Half-closes, then reads and discards for a short, bounded time, so a client still sending
-/// does not turn the close into a reset that destroys the response it has not yet read.
-fn linger_close(stream: &TcpStream) {
-    let _ = stream.shutdown(Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-    let mut sink = [0u8; 4096];
-    let mut reader = stream;
-    let until = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < until {
-        match reader.read(&mut sink) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if is_timeout(&e) => break,
-            Err(_) => break,
+/// Logs the responses that were written; `false` if the connection has to be dropped.
+fn report(result: io::Result<Vec<tap::Response>>, peer: SocketAddr, say: &dyn Fn(String)) -> bool {
+    match result {
+        Ok(done) => {
+            for r in done {
+                say(format!("{peer} {} {} {}", r.method, r.target, r.status));
+            }
+            true
+        }
+        Err(e) => {
+            say(format!("{peer} connection dropped: {:?}", e.kind()));
+            false
         }
     }
 }

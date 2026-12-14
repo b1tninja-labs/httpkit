@@ -21,14 +21,15 @@ serve:
                           address exposes DIR to other machines and must be asked for
                           explicitly with this flag; port 0 picks a free port.
     --max-connections N   most simultaneous connections (default 64); one more is closed at once
-    --head-timeout SECS   a request head not complete this long after its first byte closes the
-                          connection (default 10)
-    --idle-timeout SECS   a keep-alive connection silent this long is closed (default 30); also
-                          the limit for one blocked write
+    --head-timeout SECS   a request head not complete this long after its first byte is answered
+                          408 and the connection closes (default 10)
+    --idle-timeout SECS   a keep-alive connection silent this long is closed without a response
+                          (default 30); also the limit for one blocked write
     --max-seconds N       stop serving after N seconds (for tests and demos)
     --quiet               no per-request log lines on stderr
-    Timeouts close the connection; no 408 is sent. Prints `listening on ADDR` on stdout once
-    bound. One log line per request on stderr: peer, method, target, status.
+    Closing is staged: the write side is shut down, then input is dropped for up to half a second.
+    Prints `listening on ADDR` on stdout once bound. One log line per request on stderr: peer,
+    method, target, status.
 
 check:
     Reads a raw HTTP request (bytes, CRLF included) from FILE or standard input (also `-`),
