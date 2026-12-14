@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased (0.1.0, not published)
+## Unreleased (0.2.0)
+
+- Request bodies, opt-in: `Session::set_body_policy(BodyPolicy::Drain(..))` frames `Content-Length` and chunked content,
+  discards it, keeps the connection, answers `Expect`. The default is unchanged.
+- Conditional requests: `FileProvider::file_info` (defaulted) may supply `ETag` and modification time; `304` and `412`,
+  `ETag` and `Last-Modified` on `200` and `206`. **Behaviour change:** preconditions are now evaluated even without
+  validators, so `If-Match: "x"` is `412` and `If-None-Match: *` is `304` (0.1.0 ignored them, against RFC 9110 13.2.1).
+  A `206` answering `If-Range` omits `Content-Type` and `Last-Modified`.
+- `httpkit serve` sends weak validators from each file's size and modification time.
+- Fix: a `Transfer-Encoding` whose final coding is not a single `chunked` is `400`, not `501` (RFC 9112 6.3 item 4).
+- Fix: a request line of exactly the limit could be `414` when a read ended between CR and LF; an over-long line
+  followed by a bare LF was `400` or `414` depending on the cut.
+- `MemoryFiles` uses a `BTreeMap` (no randomly seeded hasher).
+- `cond` module; `docs/limits.md`.
+
+## 0.1.0 (2026-12-05)
 
 First usable version: the sans-I/O HTTP/1.1 server core extracted from `pxekit-http` and hardened.
 
@@ -20,9 +35,6 @@ First usable version: the sans-I/O HTTP/1.1 server core extracted from `pxekit-h
   connection cap and containment checks) and `check FILE` (what would httpkit answer to this raw request).
 - 205 tests including hostile-input, fragmentation and seeded fuzz suites; a mutation re-run (77 of 83 mutants killed, the
   6 survivors equivalent) and further per-module sweeps back 56 `ROADMAP.md` rows (`docs/evidence*.md`).
-
-Known conformance gap: received preconditions (`If-None-Match` and the others) are ignored; RFC 9110 13.2.1 says an origin server
-MUST evaluate them, so this is planned for 0.2 (`ROADMAP.md`, D6).
 
 Not done (see `ROADMAP.md`): request bodies (the decoder exists but `Session` still refuses bodies), deadlines as data, conditional requests,
 multiple ranges, TLS (a sibling's job). Request bodies are refused, not read.

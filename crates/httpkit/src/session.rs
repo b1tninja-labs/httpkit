@@ -20,6 +20,7 @@ use std::io;
 
 use crate::body::{BodyPolicy, Expectation, Framing, expectation, framing};
 use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
+use crate::cond::{CondOutcome, EntityTag, Validators, evaluate_preconditions};
 use crate::date::format_http_date;
 use crate::provider::FileProvider;
 use crate::range::{RangeOutcome, evaluate_range};
@@ -399,6 +400,9 @@ impl<P: FileProvider> Session<P> {
         }
     }
 
+    // One linear pipeline: path, lookup, preconditions, range, head. Splitting it would only move
+    // its locals into argument lists.
+    #[allow(clippy::too_many_lines)]
     fn respond(&mut self, req: &Request) {
         let head_only = req.method == Method::Head;
         let close = !req.persistent;
@@ -411,8 +415,8 @@ impl<P: FileProvider> Session<P> {
         if keep_alive_hdr {
             extra.push(("Connection", "keep-alive".to_owned()));
         }
-        let len = match self.provider.file_len(&path) {
-            Ok(Some(l)) => l,
+        let mut info = match self.provider.file_info(&path) {
+            Ok(Some(i)) => i,
             Ok(None) => {
                 // An HTTP/1.0 client that asked for keep-alive must be told it got it
                 // (RFC 9112 section 9.3, paragraph 6), a 404 included.
@@ -424,12 +428,55 @@ impl<P: FileProvider> Session<P> {
                 return;
             }
         };
-        // Range applies to GET only (RFC 9110 section 14.2, paragraph 4). If-Range cannot be
-        // satisfied because no validator is ever sent, so its presence disables Range
-        // (RFC 9110 section 13.1.5, paragraph 13).
+        let len = info.len;
+        // A server with a clock MUST NOT send a `Last-Modified` later than the message it is in
+        // (RFC 9110 section 8.8.2.1, paragraph 4). A clamped time cannot be a strong validator.
+        if let (Some(now), Some(modified)) = (self.now, info.last_modified)
+            && modified > now
+        {
+            info.last_modified = Some(now);
+            info.last_modified_is_strong = false;
+        }
+        // Preconditions come after the checks above and before Range (RFC 9110 section 13.2.1,
+        // paragraph 1; section 13.2.2).
+        let validators = Validators {
+            etag: info.etag.as_deref().and_then(EntityTag::parse),
+            last_modified: info.last_modified,
+            last_modified_is_strong: info.last_modified_is_strong,
+        };
+        let outcome =
+            evaluate_preconditions(req.method.into(), &req.headers, Some(&validators), self.now);
+        let etag = info
+            .etag
+            .as_deref()
+            .filter(|e| EntityTag::parse(e).is_some());
+        let last_modified = info
+            .last_modified
+            .and_then(|t| format_http_date(t).ok())
+            .and_then(|d| String::from_utf8(d.to_vec()).ok());
+        match outcome {
+            CondOutcome::NotModified => {
+                // Only the fields RFC 9110 section 15.4.5 lists, `Last-Modified` when there is no
+                // `ETag` to guide the cache (paragraph 4); no content and no `Content-Length`.
+                if let Some(e) = etag {
+                    extra.push(("ETag", e.to_owned()));
+                } else if let Some(d) = last_modified {
+                    extra.push(("Last-Modified", d));
+                }
+                self.queue(StatusLine::NOT_MODIFIED, &extra, close, None);
+                return;
+            }
+            CondOutcome::PreconditionFailed => {
+                self.simple(StatusLine::PRECONDITION_FAILED, &extra, close, head_only);
+                return;
+            }
+            CondOutcome::Proceed | CondOutcome::ProceedIgnoringRange => {}
+        }
+        // Range applies to GET only (RFC 9110 section 14.2, paragraph 4), and not when `If-Range`
+        // is false (section 13.1.5).
         let range_hdr = if req.method == Method::Get
             && req.header_count("range") == 1
-            && req.header_count("if-range") == 0
+            && outcome == CondOutcome::Proceed
         {
             req.header("range")
         } else {
@@ -443,6 +490,12 @@ impl<P: FileProvider> Session<P> {
                     ("Content-Length", len.to_string()),
                     ("Accept-Ranges", "bytes".to_owned()),
                 ];
+                if let Some(e) = etag {
+                    h.push(("ETag", e.to_owned()));
+                }
+                if let Some(d) = last_modified {
+                    h.push(("Last-Modified", d));
+                }
                 h.extend(extra);
                 let body = (!head_only).then_some(Body {
                     path,
@@ -454,11 +507,21 @@ impl<P: FileProvider> Session<P> {
             RangeOutcome::Partial { start, end } => {
                 let n = end - start + 1;
                 let mut h = vec![
-                    ("Content-Type", ctype.to_owned()),
                     ("Content-Length", n.to_string()),
                     ("Accept-Ranges", "bytes".to_owned()),
                     ("Content-Range", format!("bytes {start}-{end}/{len}")),
                 ];
+                if let Some(e) = etag {
+                    h.push(("ETag", e.to_owned()));
+                }
+                // A client that sent `If-Range` already holds the other representation fields (RFC
+                // 9110 section 15.3.7, paragraph 6).
+                if req.header_count("if-range") == 0 {
+                    h.push(("Content-Type", ctype.to_owned()));
+                    if let Some(d) = last_modified {
+                        h.push(("Last-Modified", d));
+                    }
+                }
                 h.extend(extra);
                 let body = Body {
                     path,

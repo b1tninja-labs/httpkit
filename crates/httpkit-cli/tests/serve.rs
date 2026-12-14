@@ -35,6 +35,28 @@ fn responses_carry_a_date_header_from_the_programs_clock() {
 }
 
 #[test]
+fn a_second_request_with_the_etag_is_304() {
+    let dir = fixture_dir();
+    let srv = start(dir.path(), |_| {});
+    let first = srv.client().get("/hello.txt");
+    let etag = first.header("etag").expect("ETag");
+    assert!(etag.starts_with("W/\""), "{etag}");
+    assert!(first.header("last-modified").is_some());
+    let mut raw = TcpStream::connect(srv.addr).unwrap();
+    let request = format!(
+        "GET /hello.txt HTTP/1.1\r\nHost: h\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+    );
+    std::io::Write::write_all(&mut raw, request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    raw.read_to_string(&mut answer).unwrap();
+    assert!(
+        answer.starts_with("HTTP/1.1 304 Not Modified\r\n"),
+        "{answer}"
+    );
+    assert!(answer.ends_with("\r\n\r\n"), "{answer}");
+}
+
+#[test]
 fn get_serves_a_file_larger_than_every_buffer_intact() {
     let dir = fixture_dir();
     let srv = start(dir.path(), |_| {});

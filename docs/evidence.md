@@ -76,3 +76,12 @@ Rows closed after the first table: `body.chunked.ext`, `body.chunked.trailer`, `
 `msg.version`, `msg.target.forms` (its `res.options` alternative is not built), `hdr.reqline` (its text was narrowed to what
 the code does: 501 only when the method alone exceeds the limit), `resp.date`. `msg.method` stays open: its known-method set
 comes from `src.iana`.
+
+## The 0.2.0 round (2026-12-13)
+
+Three subagents: request bodies (`docs/evidence-bodies.md`, 78 mutants, 74 killed), the precondition evaluator
+(`docs/evidence-cond.md`, 131 mutants, 129 killed) and hostile-input tests (`docs/evidence-hostile.md`). Wiring the
+evaluator into `Session` and two fixes were done after the merge, and broken once each: M3, M4 (the final-coding checks in
+`request.rs::check_framing`), M5 (`If-Range` ignored), M6 (no `Last-Modified` clamp), M7 (206 keeps its representation
+fields), M8 (a 412 sent as another status). All were caught. `B06` of the bodies sweep was re-run after a sibling's log
+overwrite and is still killed.

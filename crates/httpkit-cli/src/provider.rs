@@ -16,7 +16,10 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use httpkit::{FileProvider, SafePath};
+use std::time::UNIX_EPOCH;
+
+use httpkit::cond::weak_etag;
+use httpkit::{FileInfo, FileProvider, SafePath};
 
 struct Open {
     key: String,
@@ -120,6 +123,29 @@ impl FileProvider for DirProvider {
             file,
         });
         Ok(Some(len))
+    }
+
+    fn file_info(&self, path: &SafePath) -> io::Result<Option<FileInfo>> {
+        let Some(len) = self.file_len(path)? else {
+            return Ok(None);
+        };
+        let mut info = FileInfo::new(len);
+        // The validators are weak: a modification time counted in seconds cannot tell two writes in
+        // the same second apart. They answer `If-None-Match` and `If-Modified-Since`, never `If-Range`.
+        let modified = self
+            .open
+            .borrow()
+            .as_ref()
+            .and_then(|o| o.file.metadata().ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        if let Some(t) = modified {
+            info = info
+                .with_etag(weak_etag(len, t))
+                .with_last_modified(t, false);
+        }
+        Ok(Some(info))
     }
 
     fn read_at(&self, path: &SafePath, offset: u64, buf: &mut [u8]) -> io::Result<usize> {

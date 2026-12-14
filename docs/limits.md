@@ -43,7 +43,7 @@ Not configurable. A path over one of them is 400.
 
 | Numeral | Width | Past the width |
 |---|---|---|
-| `Content-Length` | `u64` | saturates; every value but zero is refused with 400 |
+| `Content-Length` | `u64` | a value over 64 bits is refused; by default any non-zero value is 400, under `BodyPolicy::Drain` it is bounded by `ChunkedLimits::max_body` |
 | chunk size | `u64` | `ChunkSizeOverflow` |
 | port in `Host` or in an absolute-form target | `u16`, at most five digits | `BadHost` (400) |
 | range position and suffix length | `u64` | saturates: a first position is then unsatisfiable, a last position or suffix means the whole file |

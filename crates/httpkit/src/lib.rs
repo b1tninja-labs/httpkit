@@ -28,7 +28,7 @@ pub use date::{
     DateError, HTTP_DATE_LEN, MAX_HTTP_DATE_SECS, format_http_date, parse_http_date,
     write_http_date,
 };
-pub use provider::{FileProvider, MemoryFiles};
+pub use provider::{FileInfo, FileProvider, MemoryFiles};
 pub use range::{RangeOutcome, evaluate_range};
 pub use request::{Authority, Host, Limits, Method, ParseError, Request, Version, parse_head};
 pub use response::{ResponseError, Status, encode_head};

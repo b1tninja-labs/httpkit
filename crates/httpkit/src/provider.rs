@@ -5,6 +5,50 @@ use std::io;
 
 use crate::sandbox::SafePath;
 
+/// What a provider knows about a file: its length and, optionally, the validators that conditional
+/// requests are evaluated against (RFC 9110 section 8.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FileInfo {
+    /// The length in bytes.
+    pub len: u64,
+    /// The entity tag as it is sent, quotes and any `W/` included (`cond::weak_etag` renders one).
+    pub etag: Option<String>,
+    /// The modification time in seconds since the Unix epoch.
+    pub last_modified: Option<u64>,
+    /// Set only if the file cannot have changed twice during the second `last_modified` names (RFC
+    /// 9110 section 8.8.2.2); without it an `If-Range` date never matches.
+    pub last_modified_is_strong: bool,
+}
+
+impl FileInfo {
+    /// A file of `len` bytes with no validators.
+    #[must_use]
+    pub fn new(len: u64) -> Self {
+        Self {
+            len,
+            etag: None,
+            last_modified: None,
+            last_modified_is_strong: false,
+        }
+    }
+
+    /// Sets the entity tag.
+    #[must_use]
+    pub fn with_etag(mut self, etag: impl Into<String>) -> Self {
+        self.etag = Some(etag.into());
+        self
+    }
+
+    /// Sets the modification time, weakly unless `strong`.
+    #[must_use]
+    pub fn with_last_modified(mut self, unix_secs: u64, strong: bool) -> Self {
+        self.last_modified = Some(unix_secs);
+        self.last_modified_is_strong = strong;
+        self
+    }
+}
+
 /// A source of files. Implementations own containment: [`SafePath`] has no traversal in it, but a
 /// provider backed by a directory must still refuse symlinks that leave the root.
 pub trait FileProvider {
@@ -14,6 +58,17 @@ pub trait FileProvider {
     ///
     /// An I/O failure; the server answers 500 and closes.
     fn file_len(&self, path: &SafePath) -> io::Result<Option<u64>>;
+
+    /// The length and validators of the file at `path`, or `Ok(None)` when there is no such file.
+    /// The session calls this once per request; the default wraps [`FileProvider::file_len`] and
+    /// gives no validators.
+    ///
+    /// # Errors
+    ///
+    /// An I/O failure; the server answers 500 and closes.
+    fn file_info(&self, path: &SafePath) -> io::Result<Option<FileInfo>> {
+        Ok(self.file_len(path)?.map(FileInfo::new))
+    }
 
     /// Reads up to `buf.len()` bytes starting at `offset`. Returning `Ok(0)` for an offset below
     /// the length reported by [`FileProvider::file_len`] is an error condition (the file shrank):

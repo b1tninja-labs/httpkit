@@ -112,6 +112,16 @@ pub(crate) struct StatusLine {
 }
 
 impl StatusLine {
+    /// RFC 9110 section 15.4.5.
+    pub(crate) const NOT_MODIFIED: Self = Self {
+        code: 304,
+        reason: "Not Modified",
+    };
+    /// RFC 9110 section 15.5.13.
+    pub(crate) const PRECONDITION_FAILED: Self = Self {
+        code: 412,
+        reason: "Precondition Failed",
+    };
     /// RFC 9110 section 15.5.14.
     pub(crate) const CONTENT_TOO_LARGE: Self = Self {
         code: 413,
