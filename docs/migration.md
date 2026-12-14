@@ -32,6 +32,9 @@ The moved code is byte-identical to `pxekit-http` `main` (085c63e) apart from `C
 2. **`Session::set_time(Option<u64>)`**: a program may supply Unix seconds; every response then carries `Date`. Not calling
    it keeps today's behaviour (no `Date`). `pxeserve` may call it with the system clock; nothing requires it.
 3. New unwired modules `chunked`, `chunked_out`, `date`, and a CLI crate `httpkit-cli` (binary `httpkit`: `serve`, `check`).
+4. **Unreleased 0.2.0** (not in 0.1.0): preconditions are evaluated (`If-Match: "x"` is 412, `If-None-Match: *` is 304,
+   even with no validators), and a `Transfer-Encoding` whose final coding is not a single `chunked` is 400 where
+   `pxekit-http` answers 501 (its "TE identity", "TE empty value", "TE twice" and `xchunked` cases).
 
 Since that commit, httpkit has 205 tests (not 94).
 
