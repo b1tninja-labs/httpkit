@@ -180,6 +180,23 @@ impl<P: FileProvider> Session<P> {
                 return;
             }
         }
+        // The request line alone may already be over the limit, terminated or not. This comes first
+        // so the answer is the same however the input was cut: a CR that ends the bytes read so far
+        // is the start of the terminator, not part of the line, and a later bare LF cannot turn a
+        // 414 into a 400.
+        let lf = self.inbuf.iter().position(|&b| b == b'\n');
+        let first = &self.inbuf[..lf.unwrap_or(self.inbuf.len())];
+        let line_len = first
+            .strip_suffix(b"\r")
+            .filter(|l| !l.contains(&b'\r'))
+            .unwrap_or(first)
+            .len();
+        let max = self.cfg.limits.max_request_line;
+        if line_len > max {
+            let err = overlong_request_line(&self.inbuf[..line_len], max);
+            self.fail(err);
+            return;
+        }
         let term = self.inbuf.windows(4).position(|w| w == b"\r\n\r\n");
         // A bare LF can never be part of a valid head: refuse now instead of waiting for a
         // terminator that will not come. Only the head being read is examined: bytes of
@@ -192,17 +209,7 @@ impl<P: FileProvider> Session<P> {
             }
         }
         let Some(pos) = term else {
-            let l = &self.cfg.limits;
-            // The request line alone may already be over the limit, terminated or not.
-            let line_len = self
-                .inbuf
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(self.inbuf.len(), |i| i.saturating_sub(1));
-            if line_len > l.max_request_line {
-                let err = overlong_request_line(&self.inbuf[..line_len], l.max_request_line);
-                self.fail(err);
-            } else if self.inbuf.len() > l.max_head {
+            if self.inbuf.len() > self.cfg.limits.max_head {
                 self.fail(ParseError::HeadTooLarge);
             }
             return;

@@ -26,10 +26,6 @@ const FORBIDDEN_IDENTS: &[&str] = &[
     "Instant",
 ];
 
-/// `HashMap` and `HashSet` seed their default hasher from the operating system. `MemoryFiles`
-/// uses one (`docs/evidence-hostile.md`, `hostile.noio`); no other source may.
-const HASH_CONTAINER_EXCEPTION: &str = "provider.rs";
-
 fn punct(token: Option<&Token>, mark: &str) -> bool {
     matches!(token, Some(Token::Punct(found)) if found == mark)
 }
@@ -81,7 +77,7 @@ fn in_group(tokens: &[Token], start: usize, found: &mut Vec<String>) {
 }
 
 /// Every violation in one source file.
-fn violations(file: &str, source: &str) -> Vec<String> {
+fn violations(_file: &str, source: &str) -> Vec<String> {
     let tokens = lex(source);
     let mut out = Vec::new();
     for (at, token) in tokens.iter().enumerate() {
@@ -89,7 +85,8 @@ fn violations(file: &str, source: &str) -> Vec<String> {
         if FORBIDDEN_IDENTS.contains(&word.as_str()) {
             out.push(word.clone());
         }
-        if matches!(word.as_str(), "HashMap" | "HashSet") && file != HASH_CONTAINER_EXCEPTION {
+        // `HashMap` and `HashSet` seed their default hasher from the operating system.
+        if matches!(word.as_str(), "HashMap" | "HashSet") {
             out.push(word.clone());
         }
         if word == "std" {
@@ -200,10 +197,6 @@ fn the_scanner_ignores_comments_strings_and_look_alikes() {
             "false hit: {code}"
         );
     }
-    assert_eq!(
-        violations(HASH_CONTAINER_EXCEPTION, "use std::collections::HashMap;"),
-        Vec::<String>::new()
-    );
     assert_eq!(
         violations("session.rs", "use std::collections::HashSet;"),
         ["HashSet"]

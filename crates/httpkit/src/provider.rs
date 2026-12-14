@@ -1,6 +1,6 @@
 //! The only way the server reaches file content.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io;
 
 use crate::sandbox::SafePath;
@@ -28,7 +28,7 @@ pub trait FileProvider {
 /// An in-memory provider for tests and tiny fixed images.
 #[derive(Debug, Default, Clone)]
 pub struct MemoryFiles {
-    files: HashMap<String, Vec<u8>>,
+    files: BTreeMap<String, Vec<u8>>,
 }
 
 impl MemoryFiles {

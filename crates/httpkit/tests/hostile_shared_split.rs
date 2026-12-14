@@ -104,13 +104,11 @@ fn hostile_differential_default_limit_fixtures() {
     }
 }
 
-/// Known defect, not fixed here: see `docs/evidence-hostile.md`. A request line exactly at the
-/// limit is refused with 414 when a read ends between its CR and its LF, and a request with both
-/// an over-long line and a later bare LF is 414 or 400 according to the cut. Remove the `ignore`
-/// when `Session::advance` is fixed.
+/// Regression (`docs/evidence-hostile.md`): a request line exactly at the limit was refused with 414
+/// when a read ended between its CR and its LF, and a request with both an over-long line and a
+/// later bare LF was 414 or 400 according to the cut.
 #[test]
-#[ignore = "session.rs: the answer depends on the cut (docs/evidence-hostile.md)"]
-fn hostile_differential_known_split_defects() {
+fn hostile_differential_request_line_split_regressions() {
     let l = small_limits();
     let mut dependent = Vec::new();
     for f in split_defects(&l) {
