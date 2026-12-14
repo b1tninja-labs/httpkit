@@ -33,7 +33,7 @@ pub use provider::{FileInfo, FileProvider, MemoryFiles};
 pub use range::{RangeOutcome, evaluate_range};
 pub use request::{Authority, Host, Limits, Method, ParseError, Request, Version, parse_head};
 pub use response::{ResponseError, Status, encode_head};
-pub use sandbox::{PathError, SafePath, sanitize_path};
+pub use sandbox::{Alias, PathError, PathProfile, SafePath, sanitize_path, sanitize_path_with};
 pub use session::{Config, ContentTypeFn, Session, octet_stream};
 
 /// The name of this crate, as Cargo knows it.

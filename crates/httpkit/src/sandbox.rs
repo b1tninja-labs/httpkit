@@ -6,6 +6,29 @@
 //! file on Windows, is refused rather than normalised, because a request-target the server
 //! "corrects" and then serves is the shape of a filter bypass (RFC 9112 section 3.2, paragraph 4).
 //!
+//! [`sanitize_path`] applies [`PathProfile::Portable`]; [`sanitize_path_with`] lets a caller choose
+//! another profile by name. The session always uses [`sanitize_path`], and answers every
+//! [`PathError`] with the same `400` and close, so the status does not say which rule refused.
+//!
+//! # Names that alias another file
+//!
+//! RFC 9110 section 17.3 paragraph 2 names two ways a file system can open something other than what
+//! was asked for by spelling: recomposition of decomposed characters and case-normalisation. Windows
+//! adds 8.3 short names and alternate data streams. [`PathProfile::defends`] answers the same
+//! question as this table:
+//!
+//! | Alias | `Portable` | `Windows` | `Posix` |
+//! |---|---|---|---|
+//! | Unicode recomposition | refused (no non-ASCII) | refused | refused |
+//! | Alternate data stream (`name:stream`) | refused (no `:`) | refused | **not defended** |
+//! | Case-insensitive collision (`A.txt`, `a.txt`) | **not defended** | **not defended** | **not defended** |
+//! | 8.3 short name (`LONGNA~1.TXT`) | **not defended** | **not defended** | **not defended** |
+//!
+//! "Not defended" means a pure function of the request cannot tell: whether two names are one file
+//! depends on the volume. A provider over such a file system must check what it actually opened
+//! (for example, compare the name the file system reports with the one requested), and must not use
+//! the request path to decide what is forbidden.
+//!
 //! Decoding follows RFC 3986 section 2.1 (percent-encoding) and is applied exactly once per
 //! segment (RFC 3986 section 2.4: decoding twice misreads an already-decoded string), after the
 //! path has been split on the *raw* `/` so an encoded slash can never become a separator.
@@ -68,7 +91,61 @@ impl fmt::Display for PathError {
 
 impl std::error::Error for PathError {}
 
+/// Which file system's rules a path is checked against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PathProfile {
+    /// Safe to hand to any common file system: refuses everything [`PathProfile::Windows`] does.
+    /// The default, and what [`sanitize_path`] and the session apply.
+    #[default]
+    Portable,
+    /// For a provider known to open files on a POSIX file system only, or one that is not a file
+    /// system at all. Weaker: a backslash, `:`, the characters Windows forbids, control characters
+    /// (CR and LF included), device names and trailing dots or spaces are all accepted, and a
+    /// segment of three or more dots is an ordinary name. Still refused: a path that does not start
+    /// with `/`, an empty segment, `.` and `..`, `%2F`, NUL, a bad or second-level escape,
+    /// non-ASCII, and the size limits. Never use it for files that Windows will open.
+    Posix,
+    /// The rules of Windows file names. The same checks as [`PathProfile::Portable`] today.
+    Windows,
+}
+
+/// A way for one name to open a file that is listed under another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Alias {
+    /// Names that differ only in letter case, on a case-insensitive volume.
+    CaseCollision,
+    /// Composed and decomposed spellings of the same characters.
+    UnicodeRecomposition,
+    /// A Windows 8.3 short name such as `LONGNA~1.TXT`.
+    ShortName,
+    /// An NTFS alternate data stream, `name:stream`.
+    DataStream,
+}
+
+impl PathProfile {
+    /// Whether [`sanitize_path_with`] under this profile refuses every spelling that uses `alias`.
+    /// `false` means the provider has to defend against it itself, or serve from a volume where it
+    /// cannot happen.
+    #[must_use]
+    pub fn defends(self, alias: Alias) -> bool {
+        match alias {
+            Alias::UnicodeRecomposition => true,
+            Alias::DataStream => self.windows_rules(),
+            Alias::CaseCollision | Alias::ShortName => false,
+        }
+    }
+
+    fn windows_rules(self) -> bool {
+        self != Self::Posix
+    }
+}
+
 /// A request path that passed the sandbox: decoded, ASCII, free of separators and traversal.
+///
+/// One made by [`sanitize_path_with`] under [`PathProfile::Posix`] keeps what that profile allows,
+/// control characters included.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SafePath {
     segments: Vec<String>,
@@ -81,8 +158,9 @@ impl SafePath {
         &self.segments
     }
 
-    /// The path as `/a/b/c` (just `/` for no segments). Safe to log; not to join onto a directory
-    /// without the provider's own containment check.
+    /// The path as `/a/b/c` (just `/` for no segments). Safe to log unless it came from
+    /// [`PathProfile::Posix`]; not to join onto a directory without the provider's own containment
+    /// check.
     #[must_use]
     pub fn to_url_path(&self) -> String {
         if self.segments.is_empty() {
@@ -135,7 +213,7 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_segment(raw: &str) -> Result<String, PathError> {
+fn decode_segment(raw: &str, windows: bool) -> Result<String, PathError> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut pos = 0;
@@ -152,7 +230,7 @@ fn decode_segment(raw: &str) -> Result<String, PathError> {
             match value {
                 0x00 => return Err(PathError::Nul),
                 b'/' => return Err(PathError::EncodedSlash),
-                b'\\' => return Err(PathError::EncodedBackslash),
+                b'\\' if windows => return Err(PathError::EncodedBackslash),
                 b'%' => return Err(PathError::DoubleEncoding),
                 _ => value,
             }
@@ -162,11 +240,13 @@ fn decode_segment(raw: &str) -> Result<String, PathError> {
         };
         match value {
             0x00 => return Err(PathError::Nul),
-            b'\\' => return Err(PathError::Backslash),
-            0x01..=0x1f | 0x7f => return Err(PathError::Control),
             0x80..=0xff => return Err(PathError::NonAscii),
-            b':' => return Err(PathError::Colon),
-            b'<' | b'>' | b'"' | b'|' | b'?' | b'*' => return Err(PathError::ForbiddenChar),
+            b'\\' if windows => return Err(PathError::Backslash),
+            0x01..=0x1f | 0x7f if windows => return Err(PathError::Control),
+            b':' if windows => return Err(PathError::Colon),
+            b'<' | b'>' | b'"' | b'|' | b'?' | b'*' if windows => {
+                return Err(PathError::ForbiddenChar);
+            }
             _ => out.push(value),
         }
     }
@@ -174,7 +254,8 @@ fn decode_segment(raw: &str) -> Result<String, PathError> {
     String::from_utf8(out).map_err(|_| PathError::NonAscii)
 }
 
-/// Validates the raw path component of a request target (no query, no fragment).
+/// Validates the raw path component of a request target (no query, no fragment) under
+/// [`PathProfile::Portable`].
 ///
 /// `/` alone is accepted and yields a path with no segments; whether that names a file is the
 /// provider's decision.
@@ -183,6 +264,16 @@ fn decode_segment(raw: &str) -> Result<String, PathError> {
 ///
 /// Returns the first [`PathError`] found; the caller should answer 400 and close.
 pub fn sanitize_path(raw: &str) -> Result<SafePath, PathError> {
+    sanitize_path_with(raw, PathProfile::Portable)
+}
+
+/// [`sanitize_path`] under a profile the caller names.
+///
+/// # Errors
+///
+/// Returns the first [`PathError`] found.
+pub fn sanitize_path_with(raw: &str, profile: PathProfile) -> Result<SafePath, PathError> {
+    let windows = profile.windows_rules();
     if raw.len() > MAX_PATH_LEN {
         return Err(PathError::TooLong);
     }
@@ -202,17 +293,18 @@ pub fn sanitize_path(raw: &str) -> Result<SafePath, PathError> {
         if segments.len() >= MAX_SEGMENTS {
             return Err(PathError::TooManySegments);
         }
-        let seg = decode_segment(raw_seg)?;
+        let seg = decode_segment(raw_seg, windows)?;
         if seg.len() > MAX_SEGMENT_LEN {
             return Err(PathError::SegmentTooLong);
         }
-        if seg.bytes().all(|b| b == b'.') {
+        // Windows also drops trailing dots, so there any run of dots is a dot segment.
+        if seg == "." || seg == ".." || (windows && seg.bytes().all(|b| b == b'.')) {
             return Err(PathError::Traversal);
         }
-        if seg.starts_with(' ') || seg.ends_with(' ') || seg.ends_with('.') {
+        if windows && (seg.starts_with(' ') || seg.ends_with(' ') || seg.ends_with('.')) {
             return Err(PathError::TrailingDotOrSpace);
         }
-        if is_reserved_device(&seg) {
+        if windows && is_reserved_device(&seg) {
             return Err(PathError::ReservedName);
         }
         segments.push(seg);
