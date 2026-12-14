@@ -11,6 +11,7 @@
 pub mod body;
 pub mod chunked;
 pub mod chunked_out;
+pub mod cond;
 pub mod date;
 pub mod provider;
 pub mod range;
@@ -22,6 +23,7 @@ pub mod session;
 pub use body::BodyPolicy;
 pub use chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress, TrailerField};
 pub use chunked_out::{Framing, encode_chunk, encode_last_chunk, framing_for_unknown_length};
+pub use cond::{CondMethod, CondOutcome, EntityTag, Validators, evaluate_preconditions, weak_etag};
 pub use date::{
     DateError, HTTP_DATE_LEN, MAX_HTTP_DATE_SECS, format_http_date, parse_http_date,
     write_http_date,
