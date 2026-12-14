@@ -392,7 +392,8 @@ fn default_policy_is_byte_for_byte_what_0_1_0_sent() {
         (chunked("GET", "", "0\r\n\r\n"), "501 Not Implemented"),
         (
             head("GET", "/s", "Transfer-Encoding: gzip\r\n"),
-            "501 Not Implemented",
+            // One departure from 0.1.0, a fix: RFC 9112 6.3 item 4 makes this a MUST 400.
+            "400 Bad Request",
         ),
         (
             chunked("GET", "Content-Length: 0\r\n", "0\r\n\r\n"),

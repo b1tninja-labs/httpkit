@@ -232,8 +232,8 @@ fn invalid_heads() {
         ),
         (
             "GET / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n",
-            TransferEncodingUnsupported,
-            501,
+            ConflictingFraming,
+            400,
         ),
         (
             "GET / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",

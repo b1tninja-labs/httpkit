@@ -151,7 +151,8 @@ pub enum ParseError {
     BadContentLength,
     /// `Content-Length` greater than zero: this server reads no request bodies.
     BodyNotSupported,
-    /// `Transfer-Encoding` together with `Content-Length`, or on an HTTP/1.0 request
+    /// `Transfer-Encoding` together with `Content-Length`, on an HTTP/1.0 request, or not ending in a single
+    /// `chunked` coding
     /// (RFC 9112 section 6.1, paragraphs 15 and 16).
     ConflictingFraming,
     /// Any `Transfer-Encoding` (501, RFC 9112 section 6.1, paragraph 11).
@@ -421,7 +422,29 @@ fn check_framing(headers: &[(String, String)], version: Version) -> Result<(), P
         if !cl_values.is_empty() || version == Version::Http10 {
             return Err(ParseError::ConflictingFraming);
         }
-        return Err(ParseError::TransferEncodingUnsupported);
+        // RFC 9112 section 6.3 item 4: a request whose final coding is not chunked has no
+        // determinable length, and the server MUST answer 400 (section 6.1 paragraph 4 forbids
+        // applying chunked twice). Coding names are case-insensitive (section 7 paragraph 2).
+        let codings: Vec<&str> = headers
+            .iter()
+            .filter(|(n, _)| n == "transfer-encoding")
+            .flat_map(|(_, v)| v.split(','))
+            .map(|c| c.trim_matches([' ', '\t']))
+            .filter(|c| !c.is_empty())
+            .collect();
+        let chunked = |c: &str| {
+            let name = c.split(';').next().unwrap_or(c);
+            name.trim_end_matches([' ', '\t'])
+                .eq_ignore_ascii_case("chunked")
+        };
+        let well_framed = codings.split_last().is_some_and(|(last, before)| {
+            last.eq_ignore_ascii_case("chunked") && !before.iter().any(|c| chunked(c))
+        });
+        return Err(if well_framed {
+            ParseError::TransferEncodingUnsupported
+        } else {
+            ParseError::ConflictingFraming
+        });
     }
     if cl != Some(0) {
         return Err(ParseError::BodyNotSupported);

@@ -59,7 +59,7 @@ fn corpus() {
         (
             "TE xchunked",
             "GET / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: xchunked\r\n\r\n",
-            501,
+            400,
         ),
         (
             "TE with 1.0",

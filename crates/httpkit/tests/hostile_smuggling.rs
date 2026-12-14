@@ -42,17 +42,17 @@ fn framing_ambiguity_is_refused_and_nothing_behind_it_is_answered() {
         (
             "TE identity",
             "GET /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: identity\r\n\r\n",
-            501,
+            400,
         ),
         (
             "TE empty value",
             "GET /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding:\r\n\r\n",
-            501,
+            400,
         ),
         (
             "TE twice",
             "GET /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
-            501,
+            400,
         ),
         (
             "TE list",
@@ -636,5 +636,25 @@ fn content_length_decimal_point_unit_and_embedded_forms_are_refused() {
     for value in ["1.0", "5k", "5 bytes", "1e3", "0 0", "0,1", "١٢", "00x0"] {
         let head = format!("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: {value}\r\n\r\n");
         refused(&format!("CL {value}"), &head, 400);
+    }
+}
+
+/// RFC 9112 section 6.3 item 4: a final coding other than `chunked` is 400 (a MUST), also with the
+/// default body policy; `gzip, chunked` frames correctly and is the unimplemented-coding 501.
+#[test]
+fn transfer_codings_not_ending_in_chunked_are_400_by_default() {
+    for (value, want) in [
+        ("gzip", 400),
+        ("chunked, gzip", 400),
+        ("chunked;q=1", 400),
+        ("chunked, chunked", 400),
+        (",", 400),
+        ("xchunked", 400),
+        ("CHUNKED", 501),
+        ("gzip, chunked", 501),
+        ("chunked,", 501),
+    ] {
+        let head = format!("GET /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: {value}\r\n\r\n");
+        refused(&format!("TE {value}"), &head, want);
     }
 }
