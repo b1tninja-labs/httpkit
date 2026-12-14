@@ -100,7 +100,44 @@ impl std::error::Error for ResponseError {}
 ///
 /// Returns [`ResponseError`] on an unsafe name or value.
 pub fn encode_head(status: Status, headers: &[(&str, &str)]) -> Result<Vec<u8>, ResponseError> {
-    let mut out = format!("HTTP/1.1 {} {}\r\n", status.code(), status.reason());
+    encode_status_head(status.into(), headers)
+}
+
+/// A status code and its reason phrase. [`Status`] is an exhaustive public enum, so the codes
+/// added after 0.1.0 are values of this type instead of new variants.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StatusLine {
+    pub(crate) code: u16,
+    pub(crate) reason: &'static str,
+}
+
+impl StatusLine {
+    /// RFC 9110 section 15.5.14.
+    pub(crate) const CONTENT_TOO_LARGE: Self = Self {
+        code: 413,
+        reason: "Content Too Large",
+    };
+    /// RFC 9110 section 15.5.18.
+    pub(crate) const EXPECTATION_FAILED: Self = Self {
+        code: 417,
+        reason: "Expectation Failed",
+    };
+}
+
+impl From<Status> for StatusLine {
+    fn from(s: Status) -> Self {
+        Self {
+            code: s.code(),
+            reason: s.reason(),
+        }
+    }
+}
+
+pub(crate) fn encode_status_head(
+    status: StatusLine,
+    headers: &[(&str, &str)],
+) -> Result<Vec<u8>, ResponseError> {
+    let mut out = format!("HTTP/1.1 {} {}\r\n", status.code, status.reason);
     for (n, v) in headers {
         let name_ok = !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
         let value_ok = v.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b));

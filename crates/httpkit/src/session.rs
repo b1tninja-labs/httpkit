@@ -7,19 +7,26 @@
 //! 2. `while session.has_output() { let n = session.poll_transmit(&mut buf)?; write(&buf[..n]); }`
 //! 3. If [`Session::should_close`] is true, close the connection once the output is written.
 //!
+//! Request content is refused unless [`Session::set_body_policy`] says otherwise. Under
+//! [`BodyPolicy::Drain`] it is read and thrown away through the same [`Session::feed`]; while a
+//! body is arriving there is no output (beyond a `100 Continue`), so keep feeding.
+//!
 //! Requests on one connection are answered strictly in order (RFC 9112 section 9.3.2); a second
 //! request is not parsed until the first response has been fully handed out. Callers must apply
-//! their own idle and total timeouts: a client that never finishes a head is simply waited for.
+//! their own idle and total timeouts: a client that never finishes a head, or the content it
+//! announced, is simply waited for.
 
 use std::io;
 
+use crate::body::{BodyPolicy, Expectation, Framing, expectation, framing};
+use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
 use crate::date::format_http_date;
 use crate::provider::FileProvider;
 use crate::range::{RangeOutcome, evaluate_range};
 use crate::request::{
-    Limits, Method, ParseError, Request, Version, overlong_request_line, parse_head,
+    Limits, Method, ParseError, Request, Version, overlong_request_line, parse_head, parse_unframed,
 };
-use crate::response::{Status, encode_head};
+use crate::response::{Status, StatusLine, encode_status_head};
 use crate::sandbox::{SafePath, sanitize_path};
 
 /// Chooses the `Content-Type` for a file. A plain function so [`Config`] stays `Copy`.
@@ -56,6 +63,18 @@ struct Body {
     remaining: u64,
 }
 
+/// A request whose content is still arriving; it is answered when the last octet has.
+struct Incoming {
+    req: Request,
+    content: Content,
+}
+
+enum Content {
+    /// This many octets still to come.
+    Length(u64),
+    Chunked(Box<ChunkedDecoder>),
+}
+
 /// One HTTP connection.
 pub struct Session<P> {
     provider: P,
@@ -65,6 +84,8 @@ pub struct Session<P> {
     head: Vec<u8>,
     head_pos: usize,
     body: Option<Body>,
+    body_policy: BodyPolicy,
+    incoming: Option<Incoming>,
     close_after: bool,
     closed: bool,
     now: Option<u64>,
@@ -82,6 +103,8 @@ impl<P: FileProvider> Session<P> {
             head: Vec::new(),
             head_pos: 0,
             body: None,
+            body_policy: BodyPolicy::Refuse,
+            incoming: None,
             close_after: false,
             closed: false,
             now: None,
@@ -96,6 +119,13 @@ impl<P: FileProvider> Session<P> {
     /// same paragraph allows. With `None` (the default) or a time past year 9999 it sends none.
     pub fn set_time(&mut self, unix_secs: Option<u64>) {
         self.now = unix_secs;
+    }
+
+    /// Chooses what to do with request content (default: [`BodyPolicy::Refuse`]). It applies to
+    /// request heads parsed after the call; a body already arriving keeps the limits it started
+    /// with.
+    pub fn set_body_policy(&mut self, policy: BodyPolicy) {
+        self.body_policy = policy;
     }
 
     fn sending(&self) -> bool {
@@ -130,6 +160,11 @@ impl<P: FileProvider> Session<P> {
 
     fn advance(&mut self) {
         if self.closed || self.close_after || self.sending() {
+            return;
+        }
+        // Content is not text: none of the head checks below may look at it.
+        if self.incoming.is_some() {
+            self.drain_content();
             return;
         }
         if self.inbuf.starts_with(b"\r\n") {
@@ -173,13 +208,110 @@ impl<P: FileProvider> Session<P> {
             return;
         };
         let end = pos + 4;
-        let parsed = parse_head(&self.inbuf[..end], &self.cfg.limits);
+        let parse = match self.body_policy {
+            BodyPolicy::Refuse => parse_head,
+            BodyPolicy::Drain(_) => parse_unframed,
+        };
+        let parsed = parse(&self.inbuf[..end], &self.cfg.limits);
         let head_only = self.inbuf.starts_with(b"HEAD ");
         self.inbuf.drain(..end);
         self.skipped_blank = false;
         match parsed {
-            Ok(req) => self.respond(&req),
+            Ok(req) => match self.body_policy {
+                BodyPolicy::Refuse => self.respond(&req),
+                BodyPolicy::Drain(limits) => self.accept(req, limits),
+            },
             Err(e) => self.fail_for(e, head_only),
+        }
+    }
+
+    /// Decides what to do with a head under [`BodyPolicy::Drain`].
+    fn accept(&mut self, req: Request, limits: ChunkedLimits) {
+        let head_only = req.method == Method::Head;
+        let framing = match framing(&req) {
+            Ok(f) => f,
+            Err(code) => {
+                self.refuse(Status::from_error_code(code), &[], head_only);
+                return;
+            }
+        };
+        let expect = expectation(&req);
+        if expect == Expectation::Unknown {
+            let status = StatusLine::EXPECTATION_FAILED;
+            // The connection survives only if there is no content left unread
+            // (RFC 9112 section 9.3, paragraph 7).
+            if framing == Framing::Empty {
+                self.simple(status, &[], !req.persistent, head_only);
+            } else {
+                self.refuse(status, &[], head_only);
+            }
+            return;
+        }
+        let content = match framing {
+            Framing::Empty => {
+                self.respond(&req);
+                return;
+            }
+            // Refused on the declared length, before any content is read.
+            Framing::Length(n) if n > limits.max_body => {
+                self.refuse(StatusLine::CONTENT_TOO_LARGE, &[], head_only);
+                return;
+            }
+            Framing::Length(n) => Content::Length(n),
+            Framing::Chunked => Content::Chunked(Box::new(ChunkedDecoder::new(limits))),
+        };
+        if expect == Expectation::Continue {
+            // A target that will be refused anyway gets its final status now, so the client need
+            // not send the content (RFC 9110 section 10.1.1, paragraph 15).
+            if sanitize_path(&req.path).is_err() {
+                self.respond(&req);
+                return;
+            }
+            // Never waits for content (paragraph 16). Content is taken up again once this has
+            // been written.
+            self.head = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+            self.head_pos = 0;
+        }
+        self.incoming = Some(Incoming { req, content });
+        if !self.sending() {
+            self.drain_content();
+        }
+    }
+
+    /// Discards what has arrived of the current content and answers once it is complete.
+    fn drain_content(&mut self) {
+        let Some(mut incoming) = self.incoming.take() else {
+            return;
+        };
+        let step: Result<(usize, bool), ChunkedError> = match &mut incoming.content {
+            Content::Length(left) => {
+                let n = usize::try_from(*left)
+                    .unwrap_or(usize::MAX)
+                    .min(self.inbuf.len());
+                *left -= n as u64;
+                Ok((n, *left == 0))
+            }
+            Content::Chunked(decoder) => decoder
+                .feed_with(&self.inbuf, |_| {})
+                .map(|(n, progress)| (n, progress == Progress::Done)),
+        };
+        match step {
+            Ok((n, done)) => {
+                self.inbuf.drain(..n);
+                if done {
+                    self.respond(&incoming.req);
+                } else {
+                    self.incoming = Some(incoming);
+                }
+            }
+            Err(e) => {
+                let status = if e.is_limit() {
+                    StatusLine::CONTENT_TOO_LARGE
+                } else {
+                    Status::BadRequest.into()
+                };
+                self.refuse(status, &[], incoming.req.method == Method::Head);
+            }
         }
     }
 
@@ -197,13 +329,25 @@ impl<P: FileProvider> Session<P> {
         } else {
             Vec::new()
         };
-        self.simple(status, &extra, true, head_only);
+        self.refuse(status, &extra, head_only);
+    }
+
+    /// Queues an error response that ends the connection; nothing buffered is looked at again.
+    fn refuse(&mut self, status: impl Into<StatusLine>, extra: &[(&str, String)], head_only: bool) {
+        self.simple(status, extra, true, head_only);
         self.inbuf.clear();
     }
 
     /// Queues a small text response.
-    fn simple(&mut self, status: Status, extra: &[(&str, String)], close: bool, head_only: bool) {
-        let text = format!("{} {}\n", status.code(), status.reason());
+    fn simple(
+        &mut self,
+        status: impl Into<StatusLine>,
+        extra: &[(&str, String)],
+        close: bool,
+        head_only: bool,
+    ) {
+        let status = status.into();
+        let text = format!("{} {}\n", status.code, status.reason);
         let mut headers: Vec<(&str, String)> = vec![
             ("Content-Type", "text/plain; charset=us-ascii".to_owned()),
             ("Content-Length", text.len().to_string()),
@@ -217,11 +361,12 @@ impl<P: FileProvider> Session<P> {
 
     fn queue(
         &mut self,
-        status: Status,
+        status: impl Into<StatusLine>,
         headers: &[(&str, String)],
         close: bool,
         body: Option<Body>,
     ) {
+        let status = status.into();
         let mut all: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
         if close {
             all.push(("Connection", "close"));
@@ -229,12 +374,12 @@ impl<P: FileProvider> Session<P> {
         let date = self
             .now
             .and_then(|t| format_http_date(t).ok())
-            .filter(|_| status.code() >= 200);
+            .filter(|_| status.code >= 200);
         let date_text = date.as_ref().and_then(|d| std::str::from_utf8(d).ok());
         if let Some(d) = date_text {
             all.push(("Date", d));
         }
-        let head = encode_head(status, &all).unwrap_or_else(|_| {
+        let head = encode_status_head(status, &all).unwrap_or_else(|_| {
             // Unreachable by construction (all values are generated here); fail closed.
             b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_vec()

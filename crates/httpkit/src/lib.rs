@@ -3,10 +3,12 @@
 //! Nothing here touches a socket, a clock or a file system. A [`Session`] is fed the bytes a
 //! connection received and yields the bytes to send; files come from a [`FileProvider`]. It parses
 //! request heads strictly (request smuggling and header-size limits are first-class), answers
-//! `GET` and `HEAD` with `Content-Length`, a single byte range and persistent connections, and maps
+//! `GET` and `HEAD` with `Content-Length`, a single byte range and persistent connections (request
+//! content is refused, or read and discarded under [`BodyPolicy::Drain`]), and maps
 //! request targets through a path sandbox. See `PLAN.md` for scope, `README.md` for the behaviours
 //! and limits, and `ROADMAP.md` for the obligation matrix.
 
+pub mod body;
 pub mod chunked;
 pub mod chunked_out;
 pub mod date;
@@ -17,6 +19,7 @@ pub mod response;
 pub mod sandbox;
 pub mod session;
 
+pub use body::BodyPolicy;
 pub use chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress, TrailerField};
 pub use chunked_out::{Framing, encode_chunk, encode_last_chunk, framing_for_unknown_length};
 pub use date::{

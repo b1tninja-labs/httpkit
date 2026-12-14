@@ -336,7 +336,9 @@ fn finish_target(rest: &str, authority: Option<Authority>) -> Result<Target, Par
     })
 }
 
-fn parse_content_length(values: &[&str]) -> Result<u64, ParseError> {
+/// The one value of the `Content-Length` lines (RFC 9112 section 6.3, item 5); `None` if it is
+/// valid but does not fit 64 bits.
+pub(crate) fn parse_content_length(values: &[&str]) -> Result<Option<u64>, ParseError> {
     let mut seen: Option<&str> = None;
     for v in values {
         for item in v.split(',') {
@@ -354,10 +356,9 @@ fn parse_content_length(values: &[&str]) -> Result<u64, ParseError> {
     }
     let canon = seen.unwrap_or("");
     if canon.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
-    // Overflowing values saturate; anything non-zero is refused anyway.
-    Ok(canon.parse::<u64>().unwrap_or(u64::MAX))
+    Ok(canon.parse::<u64>().ok())
 }
 
 /// Request line: method SP request-target SP HTTP-version (RFC 9112 section 3).
@@ -412,7 +413,7 @@ fn check_framing(headers: &[(String, String)], version: Version) -> Result<(), P
         .collect();
     let has_te = headers.iter().any(|(n, _)| n == "transfer-encoding");
     let cl = if cl_values.is_empty() {
-        0
+        Some(0)
     } else {
         parse_content_length(&cl_values)?
     };
@@ -422,7 +423,7 @@ fn check_framing(headers: &[(String, String)], version: Version) -> Result<(), P
         }
         return Err(ParseError::TransferEncodingUnsupported);
     }
-    if cl > 0 {
+    if cl != Some(0) {
         return Err(ParseError::BodyNotSupported);
     }
     Ok(())
@@ -457,6 +458,13 @@ fn is_persistent(headers: &[(String, String)], version: Version) -> bool {
 ///
 /// Returns the [`ParseError`] describing the first problem found.
 pub fn parse_head(head: &[u8], limits: &Limits) -> Result<Request, ParseError> {
+    let req = parse_unframed(head, limits)?;
+    check_framing(&req.headers, req.version)?;
+    Ok(req)
+}
+
+/// [`parse_head`] without the refusal of request content: the caller decides the framing.
+pub(crate) fn parse_unframed(head: &[u8], limits: &Limits) -> Result<Request, ParseError> {
     // A request line over its limit is 414 whatever the size of the rest: a session that sees the
     // line before the head is complete answers 414, and the answer must not depend on whether the
     // terminator arrived in the same read.
@@ -529,8 +537,6 @@ pub fn parse_head(head: &[u8], limits: &Limits) -> Result<Request, ParseError> {
         None => None,
     };
     let authority = target.authority.or(host_auth);
-
-    check_framing(&headers, version)?;
 
     let persistent = is_persistent(&headers, version);
 
