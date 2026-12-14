@@ -36,7 +36,7 @@ Limits on what a server may send. At and one over are tested in `crates/httpkit/
 | Field | Default | Meaning | Error, one over |
 |---|---|---|---|
 | `max_head` | 16384 | Largest response head in octets: status line, field lines and the final empty line. Each interim response is a head of its own. | `HeadTooLarge` |
-| `max_fields` | 64 | Most field lines in one head. | `TooManyFields` |
+| `max_fields` | 64 | Most field lines in one head. A folded continuation line is part of the field line above it; `max_head` bounds it. | `TooManyFields` |
 | `max_body` | 65536 | Largest body in octets, however framed. A `Content-Length` over it is refused with the head. | `BodyTooLarge` |
 | `max_interim` | 8 | Most `1xx` responses before the final one. | `TooManyInterim` |
 | `chunked` | `ChunkedLimits::default()` | Bounds on chunked framing, as in the table above, except that its `max_body` is replaced by `max_body` here. | `Chunked(..)` |

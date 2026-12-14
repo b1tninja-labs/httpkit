@@ -4,8 +4,8 @@
 
 - `client` module: a sans-I/O HTTP/1.1 client connection (`ClientConnection`, `ClientLimits`, `RequestSpec`,
   `Response`, `ClientError`) and `exchange` over a blocking `Read + Write` stream. One request at a time, strict
-  response parsing with the framing of RFC 9112 6.3, bounded sizes. Obsolete line folding is refused rather than
-  unfolded.
+  response parsing with the framing of RFC 9112 6.3, bounded sizes. Obsolete line folding in a response is replaced by
+  SP (RFC 9112 5.2) and ends the connection's reuse; the server still refuses it in a request.
 - Request bodies, opt-in: `Session::set_body_policy(BodyPolicy::Drain(..))` frames `Content-Length` and chunked content,
   discards it, keeps the connection, answers `Expect`. The default is unchanged.
 - Conditional requests: `FileProvider::file_info` (defaulted) may supply `ETag` and modification time; `304` and `412`,

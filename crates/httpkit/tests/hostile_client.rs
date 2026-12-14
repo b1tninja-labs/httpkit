@@ -270,8 +270,6 @@ fn hostile_client_faulty_field_lines() {
         ": no name",
         "A : space before the colon",
         "A\t: tab before the colon",
-        " A: fold or space after the status line",
-        "\tA: fold",
         "A B: space in name",
         "A: nul\0",
         "A: ctl\x01",
@@ -339,6 +337,10 @@ fn hostile_client_faulty_framing() {
         "Transfer-Encoding: chunked ; a=b, gzip",
         "Transfer-Encoding: x;p=\"a,chunked",
         "Transfer-Encoding: gzip;p=\"q\", chunked",
+        "Transfer-Encoding: chunked x",
+        "Transfer-Encoding: gz ip, chunked",
+        "Transfer-Encoding: ;a=b",
+        "Transfer-Encoding: chunked\u{e9}",
     ] {
         faulty("GET", &head(fields), BadTransferEncoding);
     }
@@ -365,6 +367,11 @@ fn hostile_client_faulty_chunks() {
         ),
         ("ffffffffffffffff\r\n", ClientError::BodyTooLarge),
         ("10001\r\n", ClientError::BodyTooLarge),
+        // Trailers are dropped unread, and a folded one is still refused.
+        (
+            "0\r\nA: b\r\n c\r\n\r\n",
+            ClientError::Chunked(ChunkedError::TrailerSyntax),
+        ),
     ] {
         faulty("GET", format!("{head}{body}").as_bytes(), want);
     }
@@ -840,4 +847,135 @@ fn hostile_client_errors_say_what_happened() {
     texts.dedup();
     assert_eq!(texts.len(), all.len());
     assert!(texts.iter().all(|t| !t.is_empty()));
+}
+
+/// RFC 9112 section 2.2 paragraph 8: a line beginning with SP or HTAB directly after the status
+/// line has nothing to continue. It is refused, not skipped and not read as a field.
+#[test]
+fn hostile_client_whitespace_before_the_first_field_is_refused() {
+    for line in [
+        " ",
+        "\t",
+        " X: y",
+        "\tX: y",
+        " Content-Length: 0",
+        " Transfer-Encoding: chunked",
+        " continuation",
+    ] {
+        for status in ["HTTP/1.1 200 OK", "HTTP/1.1 100 Continue"] {
+            for rest in ["", "Content-Length: 0\r\n"] {
+                let input = format!("{status}\r\n{line}\r\n{rest}\r\n");
+                faulty("GET", input.as_bytes(), ClientError::BadFieldLine);
+            }
+        }
+    }
+    // Also in the head that follows an interim response which had fields.
+    faulty(
+        "GET",
+        b"HTTP/1.1 100 \r\nA: b\r\n\r\nHTTP/1.1 200 OK\r\n c\r\n\r\n",
+        ClientError::BadFieldLine,
+    );
+}
+
+#[test]
+fn hostile_client_a_fold_hides_no_bad_octet() {
+    let head = "HTTP/1.1 200 OK\r\nX: y\r\n";
+    for line in [" a\0b", " a\x01", "\ta\x7f", " \x0b", " \x0c"] {
+        let input = format!("{head}{line}\r\n\r\n");
+        faulty("GET", input.as_bytes(), ClientError::BadFieldLine);
+    }
+    for line in [" a\n", " a\rb", "\n a", "\r a"] {
+        let input = format!("{head}{line}\r\n\r\n");
+        faulty("GET", input.as_bytes(), ClientError::BareCrOrLf);
+    }
+    // A fold cannot complete a field line that had no colon, or a name.
+    for lines in [
+        "Content-Length\r\n : 0",
+        "Content-\r\n Length: 0",
+        "Content-Length \r\n : 0",
+    ] {
+        let input = format!("HTTP/1.1 200 OK\r\n{lines}\r\n\r\n");
+        faulty("GET", input.as_bytes(), ClientError::BadFieldLine);
+    }
+}
+
+/// The framing rules see the unfolded value, so a fold cannot smuggle one past them.
+#[test]
+fn hostile_client_folded_framing_fields_are_judged_unfolded() {
+    use ClientError::{BadContentLength, BadTransferEncoding, BodyTooLarge, ConflictingFraming};
+    for (fields, want) in [
+        ("Content-Length: 1\r\n 2", BadContentLength),
+        ("Content-Length: 1,\r\n 2", BadContentLength),
+        ("Content-Length: 1\r\n ,2", BadContentLength),
+        ("Content-Length:\r\n ", BadContentLength),
+        (
+            "Content-Length: 2\r\n Transfer-Encoding: chunked",
+            BadContentLength,
+        ),
+        (
+            "Content-Length: 2\r\nContent-Length:\r\n 3",
+            BadContentLength,
+        ),
+        ("Content-Length:\r\n 65537", BodyTooLarge),
+        ("Transfer-Encoding:\r\n ", BadTransferEncoding),
+        ("Transfer-Encoding: chunk\r\n ed", BadTransferEncoding),
+        ("Transfer-Encoding: chunked\r\n x", BadTransferEncoding),
+        ("Transfer-Encoding: chunked\r\n ;a=b", BadTransferEncoding),
+        (
+            "Transfer-Encoding: chunked,\r\n chunked",
+            BadTransferEncoding,
+        ),
+        (
+            "Transfer-Encoding: chunked\r\n Content-Length: 5",
+            BadTransferEncoding,
+        ),
+        (
+            "Transfer-Encoding:\r\n chunked\r\nContent-Length: 0",
+            ConflictingFraming,
+        ),
+        (
+            "Content-Length:\r\n 0\r\nTransfer-Encoding: chunked",
+            ConflictingFraming,
+        ),
+    ] {
+        let input = format!("HTTP/1.1 200 OK\r\n{fields}\r\n\r\n");
+        faulty("GET", input.as_bytes(), want);
+    }
+    faulty(
+        "GET",
+        b"HTTP/1.0 200 OK\r\nTransfer-Encoding:\r\n chunked\r\n\r\n",
+        ConflictingFraming,
+    );
+}
+
+#[test]
+fn hostile_client_folded_heads_stay_within_the_limits() {
+    let head = |n: usize| {
+        let base = ok_head("X: a\r\n \r\n").len();
+        ok_head(&format!("X: a\r\n {}\r\n", "a".repeat(n - base)))
+    };
+    let n = 200;
+    assert_eq!(head(n).len(), n);
+    boundary(
+        with(|l| l.max_head = n),
+        &head(n),
+        &head(n + 1),
+        false,
+        ClientError::HeadTooLarge,
+    );
+    // A continuation line is not a field line.
+    let one = with(|l| l.max_fields = 1);
+    let folded = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length:\r\n{} 0\r\n\r\n",
+        " \r\n".repeat(100)
+    );
+    assert_eq!(under(one, folded.as_bytes(), false).error, None);
+    for unit in [" c\r\n", " \r\n", "\t\r\n"] {
+        endless(
+            "HTTP/1.1 200 OK\r\nA: b\r\n",
+            unit,
+            ClientLimits::default().max_head,
+            ClientError::HeadTooLarge,
+        );
+    }
 }

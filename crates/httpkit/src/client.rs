@@ -54,11 +54,19 @@
 //! # Strictness
 //!
 //! Lines end in CRLF only; a bare LF or bare CR is refused (RFC 9112 section 2.2 paragraphs 3 and 4
-//! allow it). Whitespace before the colon and obsolete line folding are refused. **The latter
-//! departs from RFC 9112 section 5.2 paragraph 6**, which asks a user agent to replace a fold with
-//! spaces; no part of a folded response is returned instead. Field values may hold obs-text
+//! allow it). Whitespace before the colon is refused. Field values may hold obs-text
 //! (RFC 9110 section 5.5 paragraph 4 says to treat it as opaque), returned as the characters
 //! `U+0080` to `U+00FF`.
+//!
+//! An obsolete line fold in a response field value is replaced by one SP before the value is
+//! looked at (RFC 9112 section 5.2 paragraph 6), so the framing rules above apply to the unfolded
+//! value: a folded `Content-Length` or `Transfer-Encoding` that is not valid once unfolded is
+//! refused like any other. Since another reader of the same octets may not unfold, **a response
+//! with a fold anywhere in a head, interim ones included, ends the connection's reuse**. A fold
+//! adds no field line for [`ClientLimits::max_fields`]; its octets count towards
+//! [`ClientLimits::max_head`]. A line beginning with SP or HTAB directly after the status line
+//! continues nothing and is refused (section 2.2 paragraph 8). Folded trailer fields of a chunked
+//! response are still refused.
 //!
 //! # Responses and requests are matched by order
 //!
@@ -132,7 +140,8 @@ pub struct Response {
     /// The status code, as received. RFC 9110 section 15 paragraph 6 says to treat one outside
     /// 100 to 599 like a `5xx`.
     pub status: u16,
-    /// Field lines in order, names lowercased, values trimmed of SP and HTAB.
+    /// Field lines in order, names lowercased, obsolete line folds replaced by SP, values then
+    /// trimmed of SP and HTAB.
     pub headers: Vec<(String, String)>,
     /// The content. Chunked framing is removed; other transfer codings and every content coding
     /// are not.
@@ -183,7 +192,8 @@ pub enum ClientError {
     BadStatusLine,
     /// An HTTP major version other than 1.
     UnsupportedVersion,
-    /// A field line with obs-fold, no colon, a name that is not a token or a control in its value.
+    /// A field line with no colon, a name that is not a token or a control in its value, or one
+    /// beginning with SP or HTAB with no field line before it.
     BadFieldLine,
     /// A head longer than [`ClientLimits::max_head`].
     HeadTooLarge,
@@ -197,8 +207,8 @@ pub enum ClientError {
     BadContentLength,
     /// `Transfer-Encoding` with `Content-Length`, or on an HTTP/1.0 response.
     ConflictingFraming,
-    /// A `Transfer-Encoding` with no coding, a quoted string, or `chunked` twice or with a
-    /// parameter.
+    /// A `Transfer-Encoding` with no coding, a coding name that is not a token, a quoted string,
+    /// or `chunked` twice or with a parameter.
     BadTransferEncoding,
     /// A body longer than [`ClientLimits::max_body`].
     BodyTooLarge,
@@ -414,8 +424,9 @@ impl ClientConnection {
 
     /// Whether another request may be sent on this connection, after the outstanding one if there
     /// is one. False once either side said `close`, for an HTTP/1.0 response without `keep-alive`
-    /// (RFC 9112 section 9.3 paragraph 3), for a close-delimited body, after `finish`, and after
-    /// any error other than a refusal by `send_request`.
+    /// (RFC 9112 section 9.3 paragraph 3), for a response with an obsolete line fold in a head, for
+    /// a close-delimited body, after `finish`, and after any error other than a refusal by
+    /// `send_request`.
     #[must_use]
     pub const fn is_reusable(&self) -> bool {
         !self.closing
@@ -527,7 +538,8 @@ impl ClientConnection {
             close |= option.eq_ignore_ascii_case("close");
             keep_alive |= option.eq_ignore_ascii_case("keep-alive");
         }
-        self.closing |= close;
+        // A reader that does not unfold could frame this response differently.
+        self.closing |= close || head.folded;
         if (100..200).contains(&status) {
             if self.interim >= self.limits.max_interim {
                 return Err(ClientError::TooManyInterim);
@@ -559,6 +571,8 @@ impl ClientConnection {
 /// A parsed status line and field section.
 struct Head {
     http10: bool,
+    /// Some field value was folded over more than one line.
+    folded: bool,
     response: Response,
 }
 
@@ -620,6 +634,13 @@ fn check_request(spec: &RequestSpec<'_>) -> Result<bool, ClientError> {
     Ok(close)
 }
 
+/// The octets of one line of a field value, without the SP and HTAB around them, one character per
+/// octet.
+fn field_text(line: &[u8]) -> String {
+    let text: String = line.iter().map(|&x| char::from(x)).collect();
+    text.trim_matches([' ', '\t']).to_owned()
+}
+
 /// `status-line *( field-line CRLF ) CRLF`, in which every CR and LF is already known to be part
 /// of a CRLF pair.
 fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientError> {
@@ -658,13 +679,29 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
         .iter()
         .fold(0, |n, &&d| n * 10 + u16::from(d - b'0'));
 
-    let mut headers = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut folded = false;
     for line in lines {
+        // obs-fold is OWS CRLF RWS (RFC 9112 section 5.2 paragraph 2): the CRLF and the whitespace
+        // on both sides of it become one SP. With no field line before it there is nothing to
+        // continue, and the message is rejected (section 2.2 paragraph 8).
+        if let [b' ' | b'\t', ..] = line {
+            let Some((_, value)) = headers.last_mut() else {
+                return Err(ClientError::BadFieldLine);
+            };
+            if !line.iter().all(|&x| is_text(x)) {
+                return Err(ClientError::BadFieldLine);
+            }
+            value.push(' ');
+            value.push_str(&field_text(line));
+            folded = true;
+            continue;
+        }
         if headers.len() >= max_fields {
             return Err(ClientError::TooManyFields);
         }
-        // A leading SP or HTAB (obs-fold, or section 2.2 paragraph 8) and whitespace before the
-        // colon (section 5.1 paragraph 2) both make the name something other than a token.
+        // Whitespace before the colon (section 5.1 paragraph 2) makes the name something other
+        // than a token.
         let colon = line.iter().position(|&x| x == b':');
         let Some((name, value)) = colon.map(|i| (&line[..i], &line[i + 1..])) else {
             return Err(ClientError::BadFieldLine);
@@ -673,11 +710,15 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
             return Err(ClientError::BadFieldLine);
         }
         let name = name.iter().map(|&x| char::from(x.to_ascii_lowercase()));
-        let value: String = value.iter().map(|&x| char::from(x)).collect();
-        headers.push((name.collect(), value.trim_matches([' ', '\t']).to_owned()));
+        headers.push((name.collect(), field_text(value)));
+    }
+    // A fold at either end of a value leaves an SP to be trimmed.
+    for (_, value) in &mut headers {
+        *value = value.trim_matches([' ', '\t']).to_owned();
     }
     Ok(Head {
         http10: *minor == b'0',
+        folded,
         response: Response {
             status,
             headers,
@@ -723,6 +764,11 @@ fn body_phase(head: &Head, limits: &ClientLimits) -> Result<Phase, ClientError> 
                 Some((name, _)) => (name.trim_end_matches([' ', '\t']), true),
                 None => (coding, false),
             };
+            // A name that is not a token, as `chunked` and whatever was folded onto it, names no
+            // coding.
+            if !is_token(name.as_bytes()) {
+                return Err(ClientError::BadTransferEncoding);
+            }
             // Names are case-insensitive (section 7 paragraph 2); chunked has no parameters
             // (section 7.1 paragraph 6) and is not applied twice (section 6.1 paragraph 4).
             let is_chunked = name.eq_ignore_ascii_case("chunked");
@@ -811,6 +857,13 @@ impl From<io::Error> for ExchangeError {
 /// error, `WouldBlock` and timeouts included, ends the connection. Timeouts are the stream's.
 ///
 /// Check [`ClientConnection::is_reusable`] before using the stream again.
+///
+/// Two things need the sans-I/O calls instead. A server that answers before it has read the request
+/// content and then stops reading is not heard: the write fails or times out first (RFC 9112
+/// section 9.5 paragraph 5 asks a client to watch while it sends). And octets that reach the stream
+/// while the connection is idle are not looked for before the next request is written, so a second
+/// response sent late would be taken for the next one, which section 9.2 paragraph 3 forbids: with
+/// a server that may do that, check the stream for waiting data before reusing it.
 ///
 /// # Errors
 ///

@@ -605,3 +605,91 @@ fn exchange_against_the_session() {
 
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
+
+/// RFC 9112 section 5.2: obs-fold is OWS CRLF RWS, and each one is replaced by SP before the value
+/// is looked at.
+#[test]
+fn obsolete_line_folds_in_a_response_are_replaced_by_sp() {
+    for (field, want) in [
+        ("X: a\r\n b", "a b"),
+        ("X: a\r\n\tb", "a b"),
+        ("X: a \t \r\n \t b \t", "a b"),
+        ("X:\r\n b", "b"),
+        ("X: \r\n\t\r\n b", "b"),
+        ("X: a\r\n ", "a"),
+        ("X: a\r\n b\r\n c", "a b c"),
+        // Two folds, one SP each.
+        ("X: a\r\n \r\n b", "a  b"),
+        // Whitespace inside a line is not part of a fold.
+        ("X: a  b\r\n c\t d", "a  b c\t d"),
+        ("X: a\r\n \u{e9}", "a \u{c3}\u{a9}"),
+        // A continuation that looks like a field line is part of the value.
+        ("X: a\r\n Content-Length: 9", "a Content-Length: 9"),
+    ] {
+        let input = format!("HTTP/1.1 200 OK\r\nW: 1\r\n{field}\r\nContent-Length: 2\r\n\r\nhi");
+        let outcome = run("GET", input.as_bytes(), false);
+        assert_eq!(outcome.error, None, "{field:?}");
+        let response = outcome.response.unwrap();
+        assert_eq!(response.header("x"), Some(want), "{field:?}");
+        assert_eq!(response.header("w"), Some("1"), "{field:?}");
+        assert_eq!(response.headers.len(), 3, "{field:?}");
+        assert_eq!(response.body, b"hi", "{field:?}");
+        assert!(!outcome.reusable, "{field:?}");
+    }
+}
+
+#[test]
+fn folded_framing_fields_frame_the_body_by_the_unfolded_value() {
+    for (fields, content, body) in [
+        ("Content-Length:\r\n 2", "hi", "hi"),
+        ("Content-Length: 2,\r\n 2", "hi", "hi"),
+        (
+            "Transfer-Encoding:\r\n chunked",
+            "2\r\nhi\r\n0\r\n\r\n",
+            "hi",
+        ),
+        (
+            "Transfer-Encoding: gzip,\r\n chunked",
+            "2\r\nhi\r\n0\r\n\r\n",
+            "hi",
+        ),
+    ] {
+        let input = format!("HTTP/1.1 200 OK\r\n{fields}\r\n\r\n{content}");
+        let outcome = run("GET", input.as_bytes(), false);
+        assert_eq!(outcome.error, None, "{fields:?}");
+        assert_eq!(
+            outcome.response.unwrap().body,
+            body.as_bytes(),
+            "{fields:?}"
+        );
+        assert!(!outcome.reusable, "{fields:?}");
+    }
+}
+
+/// Another reader of the same octets might not unfold, so nothing more is sent after a fold.
+#[test]
+fn a_fold_in_any_head_ends_reuse() {
+    let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    assert!(run("GET", plain, false).reusable);
+    for input in [
+        &b"HTTP/1.1 200 OK\r\nConnection:\r\n close\r\nContent-Length: 0\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\nConnection: keep-alive,\r\n x\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 100 \r\nA: b\r\n c\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nA: b\r\n c\r\n\r\n",
+    ] {
+        let outcome = run("GET", input, false);
+        assert_eq!(outcome.error, None, "{}", input.escape_ascii());
+        assert!(outcome.response.is_some());
+        assert!(!outcome.reusable, "{}", input.escape_ascii());
+    }
+    // It does not outlive the connection's own state: a later clean head cannot undo it.
+    let mut connection = sent("GET", ClientLimits::default());
+    connection
+        .feed(b"HTTP/1.1 200 OK\r\nContent-Length:\r\n 0\r\n\r\n")
+        .unwrap();
+    connection.poll_response().unwrap();
+    assert_eq!(
+        connection.send_request(&spec("GET", "/")),
+        Err(ClientError::NotReusable)
+    );
+}

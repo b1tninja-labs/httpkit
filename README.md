@@ -73,13 +73,18 @@ Without a blocking stream, drive it by hand: `send_request`, `poll_transmit` unt
 | Framing | RFC 9112 6.3: none for `HEAD`, `1xx`, `204`, `304`; chunked; `Content-Length` (repeats must agree); otherwise to the close. `Transfer-Encoding` with `Content-Length` or on HTTP/1.0 is an error. A response cut short is an error, never a short body. Codings other than a final `chunked` are not undone. |
 | Interim | `1xx` responses are dropped, at most 8 by default; `101` is an error. |
 | Matching | Bytes that arrive when no response is due are an error: before the request head has been written out, or after the response. |
-| Strictness | CRLF only, no whitespace before the colon, and no obs-fold (RFC 9112 5.2 asks a user agent to unfold it: refusing is a deliberate departure). |
-| Reuse | `is_reusable` is false after `close` from either side, HTTP/1.0 without `keep-alive`, a close-delimited body, `finish`, unsent content, or any error in a response. |
+| Strictness | CRLF only and no whitespace before the colon or before the first field line. |
+| Line folding | Each obs-fold in a response is replaced by one SP before the value is read, as RFC 9112 5.2 requires of a user agent, so framing is judged on the unfolded value. A response with a fold in any head ends the connection's reuse. Folded chunked trailers are refused. |
+| Reuse | `is_reusable` is false after `close` from either side, HTTP/1.0 without `keep-alive`, a close-delimited body, a folded head, `finish`, unsent content, or any error in a response. |
 | Limits | `ClientLimits` (`docs/limits.md`): 16 KiB head, 64 fields, 65536 octets of content, 8 interim responses. |
 | Not built | TLS, timeouts, pipelining, redirects, retries, a connection pool, proxy requests, trailers (read and dropped), content decoding. |
 
 Over TLS, the stream must report an incomplete close as an error and not as end of file (RFC 9112 9.8), or a
 close-delimited body could be cut short unnoticed.
+
+`exchange` writes the whole request before it reads, and does not look for data already waiting on an idle stream.
+A caller that must hear an early refusal of a large request, or distrusts the server's framing across requests, drives the
+connection by hand (see the documentation of `exchange`).
 
 ## Sources
 

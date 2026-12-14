@@ -138,6 +138,14 @@ pub const FIXTURES: &[Fixture] = &[
         true,
     ),
     fixture(
+        "folded",
+        "GET",
+        b"HTTP/1.1 200 OK\r\nContent-Length:\r\n 2\r\nX: a \r\n\tb\r\n \r\n\r\nok",
+        200,
+        b"ok",
+        false,
+    ),
+    fixture(
         "interim then final",
         "GET",
         b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\
