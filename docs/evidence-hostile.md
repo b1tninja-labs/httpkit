@@ -1,0 +1,129 @@
+# Evidence for the `hostile.*`, `hdr.buffer` and `hdr.numerals` rows
+
+Written 2026-12-13 against `src/` as of commit `5c35ae9`. Tests and documents only: nothing under `crates/httpkit/src` was
+changed. `ROADMAP.md` was not edited; the verdicts below are a recommendation for whoever flips the rows. No new RFC
+statement is made here: the rows' own anchors stand.
+
+`session.rs` was being changed by other work while this was written. A change to what the session accepts (request bodies,
+new statuses or header names) is expected to need the fixed sets in `hostile_shared_fuzz.rs` and
+`hostile_shared_amplify.rs` updated, and the verdicts re-checked.
+
+## Where the tests are
+
+All under `crates/httpkit/tests/`.
+
+| File | What it holds |
+|---|---|
+| `lint.rs` | `hostile.noio`: lexes `src/` (comments, doc text and string literals cannot match) and follows `use std::{...}` groups; also no dependency and no build script |
+| `hostile_shared_limits.rs` | every `Limits` and `ChunkedLimits` field at and one over, the sandbox constants, and `docs/limits.md` matching the code |
+| `hostile_shared_numerals.rs` | every numeral at and past its width; 2^62 in tiny inputs |
+| `hostile_shared_split.rs` | every split of every fixture; every prefix of every input to every public parser |
+| `hostile_shared_amplify.rs` | error size bound; one range read and sent for a 206, nothing for a 416; parser output no larger than input |
+| `hostile_shared_buffer.rs` | the head half of `hdr.buffer` |
+| `hostile_shared_fuzz.rs` | seeded mutations and splices through the session |
+| `hostile_shared_corpus/`, `hostile_shared_lex/` | the shared fixtures and the lexer |
+
+The corpus takes every request-like string literal from the request suites and every byte-string literal from the chunked
+suites by reading those sources, so a new literal fixture is covered without an edit. Fixtures that those suites build with
+`format!` from a fragment are **copied** into `built_requests()`: a new fragment there has to be added by hand.
+
+## Two split defects found
+
+Both are in `Session::advance` (`session.rs`), and both are reproduced by
+`hostile_shared_split.rs::hostile_differential_known_split_defects`, which is `#[ignore]`d so that the gates stay green.
+
+1. A request line of exactly `max_request_line` octets is served when it arrives whole, and is `414` when a `feed` ends
+   between its CR and its LF: the unterminated line is measured with the CR in it (`line_len`, the `self.inbuf.len()` arm).
+2. A request line over the limit followed later by a bare LF is `400` when it arrives whole (the bare-LF scan runs first)
+   and `414` when the line arrives before the LF.
+
+The first one contradicts `hdr.reqline` (`[ok]`) and the "accepted at the limit" half of `hostile.limits` for one
+particular segmentation.
+
+The change that was tried, in a copy outside the repository, with the whole suite and the ignored test then passing:
+measure the first line once, before the bare-LF scan and whether or not the head is complete, not counting a final CR
+unless the line already holds one (a run of CR must still be refused at the limit plus one, as
+`hostile_limits.rs::trickled_cr_and_lf_bytes_cannot_hold_the_buffer_open_forever` pins), and drop the line-length branch
+from the `let Some(pos) = term else` arm.
+
+```rust
+let lf = self.inbuf.iter().position(|&b| b == b'\n');
+let first = &self.inbuf[..lf.unwrap_or(self.inbuf.len())];
+let line_len = first
+    .strip_suffix(b"\r")
+    .filter(|l| !l.contains(&b'\r'))
+    .unwrap_or(first)
+    .len();
+let max = self.cfg.limits.max_request_line;
+if line_len > max {
+    let err = overlong_request_line(&self.inbuf[..line_len], max);
+    self.fail(err);
+    return;
+}
+```
+
+## Verdict per row
+
+| Row | Verdict | Notes |
+|---|---|---|
+| `hostile.alloc` | claimable | Numerals read from a peer are `Content-Length`, chunk size, port and range positions; none sizes an allocation. Shown with 2^62 values: an allocation from one aborts the test run. An allocation counter is not possible (`unsafe` is forbidden). One `Vec` of field-line slices in `parse_head` is collected before `max_headers` is checked; the head length is already capped by `max_head`. |
+| `hostile.amplify` | claimable | The stated multiple is 256 (`docs/limits.md`). A request can get one range; several are ignored. |
+| `hostile.limits` | claimable, with defect 1 known | Every clause has a test. The session does not honour "at the limit is accepted" for `max_request_line` under one segmentation. |
+| `hdr.numerals` | claimable | `Content-Length` and range positions saturate, chunk size and port are errors. The row says "a saturation the row names": its text should name those two when it is flipped. |
+| `hostile.noio` | **not claimable** | The lint the row describes exists and passes. But the row also says no randomness API, and `MemoryFiles` uses `std::collections::HashMap`, whose default hasher is seeded from the operating system. Change: `provider.rs`, `HashMap` to `BTreeMap` (the `use`, the field type); then delete `HASH_CONTAINER_EXCEPTION` from `lint.rs`. |
+| `hostile.truncate` | **not claimable as written** | No panic anywhere, and head, session, chunked decoder and date give "need more" or an error for every strict prefix. But `evaluate_range`, `sanitize_path` and `parse_authority` take whole values, and a prefix of a valid one can be valid (`bytes=0-1` begins `bytes=0-10`, `/boot` begins `/boot/a`). No source change can satisfy the sentence; it needs narrowing to: "every strict prefix of a valid request or chunked body gives need-more or an error; a value parser given any prefix returns a refusal or a value within bounds". With that sentence it is claimable. |
+| `hostile.differential` | **not claimable** | The two defects above. With the change above, remove the `#[ignore]` and it is claimable. |
+| `hostile.fuzz` | **not claimable** | The in-run corpus is built. There is no `cargo fuzz` target set, which the row also asks for: a `crates/httpkit/fuzz/` crate (a separate workspace, depending on `libfuzzer-sys`) with targets over `Session`, `parse_head` and `ChunkedDecoder`. The session is the `conn` engine here. |
+| `hdr.buffer` | **not claimable** | The head bound is tested. The row also requires a body window "while a body streams", and the session reads no request body. Needs `Session` to read bodies with a bounded window (`body.stream`). |
+
+## Mutation runs
+
+Run in a copy of the worktree outside the repository with its own target directory, one change at a time, restored after
+each. "Killed" names the first failing tests; "abort" means the process died on the allocation, which fails the run.
+
+### `hostile.noio`
+
+Each was appended to a source file and the built lint test run over the copy: `use std::net::TcpStream;`, `use std::fs;`,
+`use std::time::SystemTime;`, `std::thread::yield_now()`, `std::env::var`, `unsafe { }`,
+`use std::{fmt as f2, fs::File};`, `std::process::id()`, `RandomState`, `HashSet` in `session.rs`, and a
+`[dependencies]` table in the manifest. All eleven failed the lint. The control, the same words in a comment and in a
+string literal, passed.
+
+### Behaviour
+
+| Id | Row | Change to `src/` | Result |
+|---|---|---|---|
+| L1a, L1b | `hostile.limits` | `max_request_line` comparison `>` to `>=`; to `> limit + 1` (`request.rs`) | killed: `hostile_limits_max_request_line_at_and_one_over` |
+| L2a, L2b | `hostile.limits` | the same two for `max_header_line` | killed: `hostile_limits_max_header_line_at_and_one_over` |
+| L3a, L3b | `hostile.limits` | the same two for `max_headers` | killed: `hostile_limits_max_headers_at_and_one_over` |
+| L4a, L4b | `hostile.limits` | the same two for `max_head` | killed: `hostile_limits_max_head_at_and_one_over` |
+| C1a to C6b | `hostile.limits` | the same two for each of the six `ChunkedLimits` comparisons (`chunked.rs`) | all twelve killed, each by its `hostile_limits_chunked_*_at_and_one_over` |
+| S1 to S3 | `hostile.limits` | each sandbox cap comparison moved by one (`sandbox.rs`) | killed: `hostile_limits_sandbox_constants_at_and_one_over` |
+| K1 | `hostile.limits` | default `max_headers` 64 to 65 | killed: `hostile_limits_every_field_and_default_is_listed_in_docs` |
+| K2 | `hostile.limits` | the `max_head` row removed from `docs/limits.md` | killed: the same test |
+| A1 | `hostile.alloc` | reserve the chunk size when its line ends | abort: `hostile_shared_numerals.rs` |
+| A2 | `hostile.alloc` | `Vec::with_capacity(content_length)` before the refusal | abort |
+| A3 | `hostile.alloc` | `Vec::with_capacity` of the range length | abort |
+| A4 | `hostile.alloc` | `Vec::with_capacity` of the file length | killed: `hostile_alloc_a_huge_range_or_file_is_streamed_through_the_callers_buffer` |
+| U1 | `hdr.numerals` | `Content-Length` read with wrapping arithmetic | killed: `hdr_numerals_content_length_never_wraps` |
+| U2 | `hdr.numerals` | chunk size wraps | killed: `hdr_numerals_chunk_size_past_u64_is_an_error` |
+| U3 | `hdr.numerals` | port read as `u32` and cast to `u16` | killed: `hdr_numerals_port_is_u16` |
+| U4 | `hdr.numerals` | range digits wrap | killed: `hdr_numerals_range_positions_saturate` |
+| P1 | `hostile.amplify` | error text repeated twelve times | killed: `..._every_fixed_error_is_within_the_stated_bound`, `..._costs_one_range_...` |
+| P2 | `hostile.amplify` | the first of several ranges is served | killed: `..._a_206_or_416_costs_one_range_...` |
+| P3 | `hostile.amplify` | a 206 sends to the end of the file | killed: both of the above |
+| P4 | `hostile.amplify` | a 416 carries the file | killed: both of the above |
+| P5 | `hostile.amplify` | the parsed path repeated | killed: `..._no_value_parser_returns_more_than_it_was_given` and both of the above |
+| P6 | `hostile.amplify` | the chunked sink called twice | survived the first run (framing outweighed the data in every fixture); a one-chunk 4096 octet case was added and it is killed by `..._no_value_parser_returns_more_than_it_was_given` |
+| B1 | `hdr.buffer`, `hostile.fuzz` | input cap removed | killed: both `hdr_buffer_*_at_most_the_cap*` tests and `hostile_fuzz_mutated_limit_fixtures_through_the_session` |
+| B2 | `hdr.buffer` | cap one larger | killed: both `hdr_buffer_*_at_most_the_cap*` tests |
+| T1 | `hostile.truncate` | a head ending `CR LF CR` is taken as complete | killed: the prefix tests and the three split tests over session fixtures |
+| T2 | `hostile.truncate` | chunked body done at the final CR | survived the first run; `hostile_truncate_a_valid_chunked_body_is_done_only_at_its_last_octet` was added and kills it |
+| T3 | `hostile.truncate` | `parse_head` accepts a head ending in one CRLF | killed: `hostile_truncate_parse_head_refuses_every_prefix` |
+| T4 | `hostile.truncate` | the date length check weakened (a panic on a prefix) | killed: `hostile_truncate_every_prefix_of_the_value_parsers` |
+| T5 | `hostile.truncate` | range end clamped to `len` instead of `len - 1` | killed: the same test |
+| T6 | `hostile.truncate` | an escape indexed without a length check (a panic on a prefix) | killed: the same test |
+| D1 | `hostile.differential` | the skipped blank line not remembered | killed: `hostile_differential_every_smuggling_fixture_in_every_split` |
+| D2 | `hostile.differential` | chunk data treated as ended when a read ends | killed: `hostile_differential_every_chunked_fixture_in_every_split` |
+| F1 | `hostile.fuzz` | a `Server` field added to responses | killed: both `hostile_fuzz_*` tests |
+| F2 | `hostile.fuzz` | the sandbox refusal replaced by `expect` | killed: `hostile_fuzz_mutated_and_spliced_fixtures_through_the_session` |
