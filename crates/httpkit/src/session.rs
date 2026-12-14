@@ -431,10 +431,11 @@ impl<P: FileProvider> Session<P> {
         let len = info.len;
         // A server with a clock MUST NOT send a `Last-Modified` later than the message it is in
         // (RFC 9110 section 8.8.2.1, paragraph 4). A clamped time cannot be a strong validator.
-        if let (Some(now), Some(modified)) = (self.now, info.last_modified)
-            && modified > now
+        if self
+            .now
+            .is_some_and(|now| info.last_modified.is_some_and(|modified| modified > now))
         {
-            info.last_modified = Some(now);
+            info.last_modified = self.now;
             info.last_modified_is_strong = false;
         }
         // Preconditions come after the checks above and before Range (RFC 9110 section 13.2.1,
