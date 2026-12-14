@@ -61,6 +61,8 @@ pub fn run_pieces(method: &str, limits: ClientLimits, pieces: &[&[u8]], close: b
     }
     let response = connection.poll_response();
     assert_eq!(connection.poll_response(), None, "a response is given once");
+    // An error after a complete response is not returned by `feed`; it is kept.
+    let error = error.or(connection.failure());
     Outcome {
         error,
         response,

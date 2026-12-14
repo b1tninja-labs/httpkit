@@ -7,8 +7,8 @@ mod hostile_common;
 
 use client_common::{FIXTURES, Outcome, drain, run, run_pieces, sent, spec};
 use hostile_common::{Xorshift, iterations};
+use httpkit::ChunkedError;
 use httpkit::client::{ClientConnection, ClientError, ClientLimits, RequestSpec};
-use httpkit::{ChunkedError, ChunkedLimits};
 
 #[test]
 fn hostile_client_every_prefix_is_waited_for_and_is_an_error_at_the_close() {
@@ -224,7 +224,11 @@ fn hostile_client_faulty_status_lines() {
     for line in [
         "",
         "HTTP/1.1",
-        "HTTP/1.1 200",
+        "HTTP/1.1 ",
+        "HTTP/1.1 20",
+        "HTTP/1.1 200OK",
+        "HTTP/1.1 200\t",
+        "HTTP/1.1 2000",
         "HTTP/1.1  200 OK",
         "HTTP/1.1\t200 OK",
         "HTTP/1.1 20 OK",
@@ -335,14 +339,21 @@ fn hostile_client_faulty_framing() {
         "Transfer-Encoding: chunked, gzip, chunked",
         "Transfer-Encoding: chunked;a=b",
         "Transfer-Encoding: chunked ; a=b, gzip",
-        "Transfer-Encoding: x;p=\"a,chunked",
-        "Transfer-Encoding: gzip;p=\"q\", chunked",
+        "Transfer-Encoding: \"chunked\"",
         "Transfer-Encoding: chunked x",
         "Transfer-Encoding: gz ip, chunked",
         "Transfer-Encoding: ;a=b",
         "Transfer-Encoding: chunked\u{e9}",
     ] {
         faulty("GET", &head(fields), BadTransferEncoding);
+    }
+    for fields in [
+        "Transfer-Encoding: gzip",
+        "Transfer-Encoding: gzip, chunked",
+        "Transfer-Encoding: chunked, gzip",
+        "Transfer-Encoding: x;p=\"a,chunked",
+    ] {
+        faulty("GET", &head(fields), ClientError::UnsupportedTransferCoding);
     }
     faulty(
         "GET",
@@ -510,13 +521,6 @@ fn hostile_client_max_body_at_and_one_over_in_every_framing() {
         false,
         ClientError::BodyTooLarge,
     );
-    // The chunked limits' own max_body is not the one that counts.
-    let ignored = with(|l| {
-        l.max_body = 5;
-        l.chunked.max_body = 0;
-    });
-    let ok = under(ignored, chunked("2\r\nbb\r\n").as_bytes(), false);
-    assert_eq!(ok.response.unwrap().body, b"bbbbb");
 }
 
 #[test]
@@ -537,7 +541,7 @@ fn hostile_client_max_interim_at_and_one_over() {
 fn hostile_client_chunked_framing_limits_are_the_callers() {
     let chunked =
         |body: &str| format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
-    let set = |edit: fn(&mut ChunkedLimits)| with(|l| edit(&mut l.chunked));
+    let set = |edit: fn(&mut ClientLimits)| with(edit);
     for (limits, at, over, want) in [
         (
             set(|c| c.max_size_line = 3),
@@ -653,15 +657,12 @@ fn hostile_client_data_after_a_response_is_never_a_second_one() {
         for cut in [COMPLETE.len(), together.len()] {
             let mut connection = sent("GET", ClientLimits::default());
             let first = connection.feed(&together[..cut]);
+            assert_eq!(first, Ok(cut));
             if cut == COMPLETE.len() {
-                assert_eq!(first, Ok(cut));
-                assert_eq!(
-                    connection.feed(&together[cut..]),
-                    Err(ClientError::UnsolicitedData)
-                );
-            } else {
-                assert_eq!(first, Err(ClientError::UnsolicitedData));
+                // Still waiting to be taken, so no error yet.
+                assert_eq!(connection.feed(&together[cut..]), Ok(together.len() - cut));
             }
+            assert_eq!(connection.failure(), Some(ClientError::UnsolicitedData));
             assert!(!connection.is_reusable());
             // The response that had ended is kept; it blocks nothing but is given once.
             assert_eq!(
@@ -670,6 +671,7 @@ fn hostile_client_data_after_a_response_is_never_a_second_one() {
             );
             assert_eq!(connection.poll_response().unwrap().body, b"x");
             assert_eq!(connection.poll_response(), None);
+            assert_eq!(connection.finish(), Err(ClientError::UnsolicitedData));
             assert_eq!(
                 connection.send_request(&spec("GET", "/")),
                 Err(ClientError::NotReusable)
@@ -770,7 +772,7 @@ fn hostile_client_endless_input_is_refused_within_the_limits() {
         limits.max_body + 64,
         ClientError::BodyTooLarge,
     );
-    let c = limits.chunked;
+    let c = limits;
     for (start, unit, most, want) in [
         (
             "0\r\n",
@@ -836,13 +838,15 @@ fn hostile_client_errors_say_what_happened() {
         ClientError::BadContentLength,
         ClientError::ConflictingFraming,
         ClientError::BadTransferEncoding,
+        ClientError::UnsupportedTransferCoding,
         ClientError::BodyTooLarge,
         ClientError::Chunked(ChunkedError::BareLf),
         ClientError::NoResponse,
         ClientError::Truncated,
+        ClientError::Aborted,
     ];
     let mut texts: Vec<String> = all.iter().map(ToString::to_string).collect();
-    assert!(texts[21].contains(&ChunkedError::BareLf.to_string()));
+    assert!(texts[22].contains(&ChunkedError::BareLf.to_string()));
     texts.sort();
     texts.dedup();
     assert_eq!(texts.len(), all.len());
@@ -924,6 +928,10 @@ fn hostile_client_folded_framing_fields_are_judged_unfolded() {
         (
             "Transfer-Encoding: chunked,\r\n chunked",
             BadTransferEncoding,
+        ),
+        (
+            "Transfer-Encoding: gzip,\r\n chunked",
+            ClientError::UnsupportedTransferCoding,
         ),
         (
             "Transfer-Encoding: chunked\r\n Content-Length: 5",

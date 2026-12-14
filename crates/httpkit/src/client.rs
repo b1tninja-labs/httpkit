@@ -3,8 +3,9 @@
 //! [`ClientConnection`] writes one request, reads the one response to it and says whether the
 //! connection may carry another. It never opens a socket: the caller moves the bytes
 //! ([`ClientConnection::poll_transmit`], [`ClientConnection::feed`],
-//! [`ClientConnection::finish`]), so TLS is whatever the caller wraps around them. [`exchange`] is
-//! the same loop over a blocking `Read + Write` stream. The first consumer is DNS over HTTPS
+//! [`ClientConnection::finish`], [`ClientConnection::abort`]), so TLS is whatever the caller wraps
+//! around them. [`exchange`] and [`exchange_with`] are the same loop over a blocking
+//! `Read + Write` stream. The first consumer is DNS over HTTPS
 //! (RFC 8484 section 4.1), where the stream is a TLS one (section 5 paragraph 1).
 //!
 //! ```
@@ -38,10 +39,11 @@
 //!   section 15.2 paragraph 3); `101` is an error, since this client never asks to switch;
 //! * `Transfer-Encoding` together with `Content-Length` is an error (item 3), as is
 //!   `Transfer-Encoding` on an HTTP/1.0 response (section 6.1 paragraph 16);
-//! * a final coding of `chunked` is decoded by [`ChunkedDecoder`] and the trailers are dropped
-//!   (section 7.1.2 paragraph 3 allows it). Any other final coding is read to the close of the
-//!   connection (item 4). **Codings other than the final `chunked` are not undone**: the body still
-//!   has them applied, and the `transfer-encoding` field in the response says which;
+//! * the one transfer coding accepted is `chunked`, decoded by [`ChunkedDecoder`] with the
+//!   trailers dropped (section 7.1.2 paragraph 3 allows it). Any other coding, before `chunked` or
+//!   instead of it, is [`ClientError::UnsupportedTransferCoding`]: this client sends no `TE`, so
+//!   `chunked` is the only coding a server may use (section 7.4 paragraph 6), and it can undo no
+//!   other, so the body would not be the content (section 6 paragraph 1);
 //! * `Content-Length`, repeated or as a list, is accepted only when every value is the same
 //!   decimal number (item 5);
 //! * otherwise the body ends when the server closes, and is complete only when the caller says so
@@ -49,12 +51,25 @@
 //!
 //! A response cut short is an error, never a short body (RFC 9112 section 8 paragraph 2). Over TLS,
 //! a close-delimited response is complete only after a valid closure alert (section 9.8
-//! paragraph 6): call `finish` only then, and drop the connection on an incomplete close.
+//! paragraph 6): call `finish` only then. After a reset, an incomplete close or a time-out, call
+//! [`ClientConnection::abort`] instead, which never completes a body;
+//! [`ClientConnection::response_started`] says whether any of a response had arrived.
+//!
+//! # Time limits
+//!
+//! Nothing here reads a clock. A server that sends an octet at a time satisfies every per-read
+//! time-out, so a limit on the whole exchange is the caller's: with the sans-I/O calls, check the
+//! time between reads and [`ClientConnection::abort`] when it is up; [`exchange_with`] does the
+//! same for a blocking stream.
 //!
 //! # Strictness
 //!
 //! Lines end in CRLF only; a bare LF or bare CR is refused (RFC 9112 section 2.2 paragraphs 3 and 4
-//! allow it). Whitespace before the colon is refused. Field values may hold obs-text
+//! allow it). The parts of a status line are separated by one SP, with one tolerance: a line that
+//! ends straight after the status code is read as one with an empty reason phrase. A server must
+//! send that last SP (section 4 paragraph 9), but without it the code and the end of the line are
+//! still unambiguous and no framing depends on it (paragraph 3 allows lenient parsing and warns of
+//! the risk when readers of the same octets differ). Whitespace before the colon is refused. Field values may hold obs-text
 //! (RFC 9110 section 5.5 paragraph 4 says to treat it as opaque), returned as the characters
 //! `U+0080` to `U+00FF`.
 //!
@@ -72,18 +87,27 @@
 //!
 //! HTTP/1.1 has no request identifier (RFC 9112 section 9.2 paragraph 1), so anything that arrives
 //! when no response is due is refused (paragraph 3): before a request, before the request head has
-//! been taken by `poll_transmit`, or after the response has ended (section 6.3 paragraph 8: never
-//! a second response). After such an error the connection is unusable, but a response that had
-//! already ended can still be taken with [`ClientConnection::poll_response`].
+//! been taken for sending, or after the response has ended (section 6.3 paragraph 8: never a second
+//! response). The connection is then unusable.
+//!
+//! An error never costs a response that had already ended. While one waits to be taken,
+//! [`ClientConnection::feed`] and [`ClientConnection::finish`] succeed, so that `feed(data)?` cannot
+//! skip [`ClientConnection::poll_response`]; the error is kept, [`ClientConnection::failure`] shows
+//! it, `is_reusable` is false at once, and the first `feed` or `finish` after the response has been
+//! taken returns it.
 
 use core::fmt;
+use core::ops::ControlFlow;
 use std::io::{self, Read, Write};
 
 use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
-use crate::request::{parse_authority, parse_content_length};
+use crate::request::{Version, parse_authority, parse_content_length};
 
 /// Limits on what a server may send. Exceeding one is an error, never a truncation; a value equal
 /// to the limit is accepted.
+///
+/// The five after `max_interim` bound chunked framing and mean what the fields of the same names in
+/// [`ChunkedLimits`] mean, with the same defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientLimits {
     /// Largest response head in octets: status line, field lines and the final empty line. Each
@@ -95,18 +119,31 @@ pub struct ClientLimits {
     pub max_body: usize,
     /// Most `1xx` responses before the final one.
     pub max_interim: usize,
-    /// Bounds on chunked framing. Its `max_body` is not used: [`ClientLimits::max_body`] is.
-    pub chunked: ChunkedLimits,
+    /// Longest chunk-size line (digits and extensions), excluding the CRLF.
+    pub max_size_line: usize,
+    /// Most chunk extension octets in the whole body.
+    pub max_chunk_ext_total: usize,
+    /// Most octets in the trailer section.
+    pub max_trailer_total: usize,
+    /// Most trailer field lines.
+    pub max_trailer_fields: usize,
+    /// Most octets in a chunked body that are not chunk data.
+    pub max_chunk_overhead: usize,
 }
 
 impl Default for ClientLimits {
     fn default() -> Self {
+        let chunked = ChunkedLimits::default();
         Self {
             max_head: 16 * 1024,
             max_fields: 64,
             max_body: 65536,
             max_interim: 8,
-            chunked: ChunkedLimits::default(),
+            max_size_line: chunked.max_size_line,
+            max_chunk_ext_total: chunked.max_chunk_ext_total,
+            max_trailer_total: chunked.max_trailer_total,
+            max_trailer_fields: chunked.max_trailer_fields,
+            max_chunk_overhead: chunked.max_chunk_overhead,
         }
     }
 }
@@ -120,9 +157,10 @@ pub struct RequestSpec<'a> {
     /// The method, a token, case-sensitive (RFC 9112 section 3.1). `CONNECT` is refused: there is
     /// no tunnel.
     pub method: &'a str,
-    /// The request target: origin-form, starting with `/` (RFC 9112 section 3.2.1), already
-    /// percent-encoded; or `*` with `OPTIONS` (section 3.2.4). There is no absolute-form, which is
-    /// for proxies (section 3.2.2 paragraph 1).
+    /// The request target, already percent-encoded: origin-form, `absolute-path [ "?" query ]`
+    /// (RFC 9112 section 3.2.1), so a `/` followed by the `pchar`s, `/` and `?` of RFC 3986 sections
+    /// 3.3 and 3.4; or `*` with `OPTIONS` (section 3.2.4). There is no absolute-form, which is for
+    /// proxies (section 3.2.2 paragraph 1).
     pub target: &'a str,
     /// The `Host` value: `uri-host [ ":" port ]`, never empty, without userinfo or
     /// percent-encoding.
@@ -134,17 +172,32 @@ pub struct RequestSpec<'a> {
     pub body: &'a [u8],
 }
 
+impl RequestSpec<'_> {
+    /// Checks everything [`ClientConnection::send_request`] would check of this request, without a
+    /// connection and without sending.
+    ///
+    /// # Errors
+    ///
+    /// The refusal `send_request` would give: one of [`ClientError::InvalidMethod`] to
+    /// [`ClientError::ReservedHeader`].
+    pub fn validate(&self) -> Result<(), ClientError> {
+        check_request(self).map(|_close| ())
+    }
+}
+
 /// A final response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
+    /// The version on the status line. A higher `HTTP/1.x` minor version is read, and reported, as
+    /// `HTTP/1.1` (RFC 9110 section 2.5).
+    pub version: Version,
     /// The status code, as received. RFC 9110 section 15 paragraph 6 says to treat one outside
     /// 100 to 599 like a `5xx`.
     pub status: u16,
     /// Field lines in order, names lowercased, obsolete line folds replaced by SP, values then
     /// trimmed of SP and HTAB.
     pub headers: Vec<(String, String)>,
-    /// The content. Chunked framing is removed; other transfer codings and every content coding
-    /// are not.
+    /// The content. Chunked framing is removed; content codings are not.
     pub body: Vec<u8>,
 }
 
@@ -168,8 +221,8 @@ impl Response {
 pub enum ClientError {
     /// The method is not a token, or is `CONNECT`.
     InvalidMethod,
-    /// The target is not origin-form or a permitted `*`, or holds whitespace, a control, `#` or a
-    /// non-ASCII octet.
+    /// The target is neither origin-form nor a permitted `*`: it holds a character that must be
+    /// percent-encoded, a `#`, or a `%` not followed by two hex digits.
     InvalidTarget,
     /// The host is not `uri-host [ ":" port ]`.
     InvalidHost,
@@ -188,7 +241,7 @@ pub enum ClientError {
     UnsolicitedData,
     /// A line ended without CRLF.
     BareCrOrLf,
-    /// The status line is not `HTTP/d.d SP ddd SP [reason]` (RFC 9112 section 4).
+    /// The status line is not `HTTP/d.d SP ddd [ SP [reason] ]` (RFC 9112 section 4).
     BadStatusLine,
     /// An HTTP major version other than 1.
     UnsupportedVersion,
@@ -210,6 +263,8 @@ pub enum ClientError {
     /// A `Transfer-Encoding` with no coding, a coding name that is not a token, a quoted string,
     /// or `chunked` twice or with a parameter.
     BadTransferEncoding,
+    /// A transfer coding other than `chunked` (RFC 9112 section 7.4 paragraph 6).
+    UnsupportedTransferCoding,
     /// A body longer than [`ClientLimits::max_body`].
     BodyTooLarge,
     /// Faulty chunked framing, or a framing limit.
@@ -219,6 +274,9 @@ pub enum ClientError {
     NoResponse,
     /// The server closed inside a response.
     Truncated,
+    /// The caller gave the connection up with [`ClientConnection::abort`] while no response was
+    /// due.
+    Aborted,
 }
 
 impl fmt::Display for ClientError {
@@ -244,10 +302,12 @@ impl fmt::Display for ClientError {
             Self::BadContentLength => "invalid Content-Length",
             Self::ConflictingFraming => "conflicting response framing",
             Self::BadTransferEncoding => "invalid Transfer-Encoding",
+            Self::UnsupportedTransferCoding => "unsupported transfer coding",
             Self::BodyTooLarge => "response body exceeds the limit",
             Self::Chunked(e) => return write!(f, "chunked response refused: {e}"),
             Self::NoResponse => "connection closed before a response",
             Self::Truncated => "response ended early",
+            Self::Aborted => "connection aborted by the caller",
         };
         f.write_str(text)
     }
@@ -282,6 +342,8 @@ pub struct ClientConnection {
     /// Octets of the response head read so far.
     head: Vec<u8>,
     interim: usize,
+    /// Some octet of a response to the last request has arrived.
+    started: bool,
     /// The response whose content is being read.
     current: Option<Response>,
     /// A complete response that has not been taken.
@@ -304,6 +366,7 @@ impl ClientConnection {
             phase: Phase::Idle,
             head: Vec::new(),
             interim: 0,
+            started: false,
             current: None,
             ready: None,
             closing: false,
@@ -352,23 +415,39 @@ impl ClientConnection {
         self.head_request = spec.method == "HEAD";
         self.closing = close;
         self.interim = 0;
+        self.started = false;
         self.head.clear();
         self.phase = Phase::Head;
         Ok(())
     }
 
+    /// The request octets still to be sent, empty when there are none. To write them without a copy
+    /// (one TLS record for head and content, say), write from this slice and report what was
+    /// accepted to [`ClientConnection::advance_transmit`].
+    #[must_use]
+    pub fn pending_transmit(&self) -> &[u8] {
+        &self.out[self.out_pos..]
+    }
+
+    /// Counts the first `n` octets of [`ClientConnection::pending_transmit`] as sent. An `n` past
+    /// the end counts all of them.
+    pub fn advance_transmit(&mut self, n: usize) {
+        self.out_pos += n.min(self.out.len() - self.out_pos);
+    }
+
     /// Copies request octets still to be written into `buf` and returns how many: zero when there
     /// are none or `buf` is empty. Octets returned here count as sent.
     pub fn poll_transmit(&mut self, buf: &mut [u8]) -> usize {
-        let rest = &self.out[self.out_pos..];
+        let rest = self.pending_transmit();
         let n = rest.len().min(buf.len());
         buf[..n].copy_from_slice(&rest[..n]);
-        self.out_pos += n;
+        self.advance_transmit(n);
         n
     }
 
-    /// Takes octets received from the server. However they are cut into calls, the outcome is the
-    /// same. On success all of `data` was taken and its length is returned.
+    /// Takes octets received from the server. However they are cut into calls, the response and
+    /// [`ClientConnection::failure`] come out the same. On success all of `data` was taken and its
+    /// length is returned.
     ///
     /// If the response ends while request content is still unsent, the rest is discarded and the
     /// connection is not reused (RFC 9112 section 9.5 paragraph 5).
@@ -376,45 +455,98 @@ impl ClientConnection {
     /// # Errors
     ///
     /// Why the response was refused. The connection is then unusable and every later call returns
-    /// the same error. A response that ended before the offending octet is still returned by
-    /// [`ClientConnection::poll_response`].
+    /// the same error.
+    ///
+    /// Never while a complete response waits to be taken: what is wrong with the octets after it is
+    /// kept for later (see [`ClientConnection::failure`]) and this returns `Ok`.
     pub fn feed(&mut self, data: &[u8]) -> Result<usize, ClientError> {
-        if let Some(e) = self.failed {
-            return Err(e);
-        }
         let mut rest = data;
-        while !rest.is_empty() {
+        while self.failed.is_none() && !rest.is_empty() {
             match self.step(rest) {
                 Ok(n) => rest = &rest[n..],
-                Err(e) => return Err(self.fail(e)),
+                Err(e) => {
+                    self.fail(e);
+                }
             }
         }
-        Ok(data.len())
+        self.surfaced().map(|()| data.len())
     }
 
     /// Reports that the server closed the connection in an orderly way (over TLS: after its
-    /// closure alert). This completes a close-delimited response.
+    /// closure alert). This completes a close-delimited response, so after anything else call
+    /// [`ClientConnection::abort`] instead.
     ///
     /// # Errors
     ///
     /// [`ClientError::NoResponse`] or [`ClientError::Truncated`] when a response was due and is not
-    /// complete, or the error the connection already failed with.
+    /// complete, or the error the connection already failed with. As for
+    /// [`ClientConnection::feed`], never while a complete response waits to be taken.
     pub fn finish(&mut self) -> Result<(), ClientError> {
+        if self.failed.is_none() {
+            match self.phase {
+                Phase::Idle => {}
+                Phase::UntilClose => self.complete(),
+                Phase::Head | Phase::Length(_) | Phase::Chunked(_) => {
+                    self.fail(self.cut_short());
+                }
+            }
+            self.closing = true;
+        }
+        self.surfaced()
+    }
+
+    /// Gives the connection up without completing anything: after a reset, an incomplete TLS close,
+    /// a time-out, or when the caller will not wait. A close-delimited body read so far is dropped,
+    /// never returned. A response that had already ended can still be taken.
+    ///
+    /// Returns why the connection is now unusable: the error it had already failed with; otherwise,
+    /// when a response was due, [`ClientError::NoResponse`] if no octet of one had arrived and
+    /// [`ClientError::Truncated`] if some had; otherwise [`ClientError::Aborted`].
+    pub fn abort(&mut self) -> ClientError {
         if let Some(e) = self.failed {
-            return Err(e);
+            return e;
         }
-        match self.phase {
-            Phase::Idle => {}
-            Phase::UntilClose => self.complete(),
-            Phase::Head if self.head.is_empty() && self.interim == 0 => {
-                return Err(self.fail(ClientError::NoResponse));
-            }
-            Phase::Head | Phase::Length(_) | Phase::Chunked(_) => {
-                return Err(self.fail(ClientError::Truncated));
-            }
+        let error = if matches!(self.phase, Phase::Idle) {
+            ClientError::Aborted
+        } else {
+            self.cut_short()
+        };
+        self.fail(error)
+    }
+
+    /// Whether any octet of a response to the last request has arrived, interim responses included.
+    /// It stays so after the response has ended or failed, until the next request is accepted.
+    /// Octets refused as [`ClientError::UnsolicitedData`] are no response and do not count.
+    ///
+    /// When it is false after a failure, the server has said nothing about the request. Whether to
+    /// send it again is still the caller's decision: the server may have acted on it.
+    #[must_use]
+    pub const fn response_started(&self) -> bool {
+        self.started
+    }
+
+    /// The error that made the connection unusable, if one did. It may be set while a complete
+    /// response still waits to be taken.
+    #[must_use]
+    pub const fn failure(&self) -> Option<ClientError> {
+        self.failed
+    }
+
+    /// The failure, unless a complete response is waiting: that is to be taken first.
+    fn surfaced(&self) -> Result<(), ClientError> {
+        match self.failed {
+            Some(e) if self.ready.is_none() => Err(e),
+            _ => Ok(()),
         }
-        self.closing = true;
-        Ok(())
+    }
+
+    /// Which error an end inside a due response is.
+    const fn cut_short(&self) -> ClientError {
+        if self.started {
+            ClientError::Truncated
+        } else {
+            ClientError::NoResponse
+        }
     }
 
     /// Takes the response, once it is complete.
@@ -425,8 +557,8 @@ impl ClientConnection {
     /// Whether another request may be sent on this connection, after the outstanding one if there
     /// is one. False once either side said `close`, for an HTTP/1.0 response without `keep-alive`
     /// (RFC 9112 section 9.3 paragraph 3), for a response with an obsolete line fold in a head, for
-    /// a close-delimited body, after `finish`, and after any error other than a refusal by
-    /// `send_request`.
+    /// a close-delimited body, after `finish` or `abort`, and after any error other than a refusal
+    /// by `send_request`.
     #[must_use]
     pub const fn is_reusable(&self) -> bool {
         !self.closing
@@ -467,6 +599,7 @@ impl ClientConnection {
         if matches!(self.phase, Phase::Idle) || self.out_pos < self.out_head {
             return Err(ClientError::UnsolicitedData);
         }
+        self.started = true;
         let (used, done) = match &mut self.phase {
             Phase::Idle => return Err(ClientError::UnsolicitedData),
             Phase::Head => return self.head_octet(data[0]).map(|()| 1),
@@ -548,7 +681,7 @@ impl ClientConnection {
             return Ok(());
         }
         // Section 9.3 paragraph 3.
-        self.closing |= head.http10 && !keep_alive;
+        self.closing |= head.response.version == Version::Http10 && !keep_alive;
 
         let framing = if self.head_request || status == 204 || status == 304 {
             Phase::Idle
@@ -570,7 +703,6 @@ impl ClientConnection {
 
 /// A parsed status line and field section.
 struct Head {
-    http10: bool,
     /// Some field value was folded over more than one line.
     folded: bool,
     response: Response,
@@ -588,18 +720,37 @@ fn is_text(b: u8) -> bool {
     b == b'\t' || (b >= b' ' && b != 0x7F)
 }
 
+/// `origin-form = absolute-path [ "?" query ]` (RFC 9112 section 3.2.1 paragraph 2), where
+/// `absolute-path = 1*( "/" segment )` (RFC 9110 section 4.1 paragraph 3), `segment = *pchar` and
+/// `query = *( pchar / "/" / "?" )` (RFC 3986 sections 3.3 and 3.4). The first `?` starts the query
+/// and `/` and `?` may both follow it, so this is a `/` and then any of `pchar`, `/` and `?`.
+fn is_origin_form(target: &str) -> bool {
+    let mut octets = target.bytes();
+    if octets.next() != Some(b'/') {
+        return false;
+    }
+    while let Some(b) = octets.next() {
+        let allowed = match b {
+            // pct-encoded = "%" HEXDIG HEXDIG (RFC 3986 section 2.1).
+            b'%' => (0..2).all(|_| octets.next().is_some_and(|h| h.is_ascii_hexdigit())),
+            // unreserved, sub-delims, ":" and "@" (sections 2.2, 2.3 and 3.3), "/" and "?".
+            _ => b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&b),
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
 /// Checks everything a caller supplies, returning whether it asks to close.
 fn check_request(spec: &RequestSpec<'_>) -> Result<bool, ClientError> {
     if !is_token(spec.method.as_bytes()) || spec.method == "CONNECT" {
         return Err(ClientError::InvalidMethod);
     }
+    // asterisk-form is only for a server-wide OPTIONS (RFC 9112 section 3.2.4).
     let asterisk = spec.target == "*" && spec.method == "OPTIONS";
-    let origin = spec.target.starts_with('/')
-        && spec
-            .target
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'#');
-    if !asterisk && !origin {
+    if !asterisk && !is_origin_form(spec.target) {
         return Err(ClientError::InvalidTarget);
     }
     if parse_authority(spec.host).is_err() {
@@ -648,7 +799,8 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
         .split(|&b| b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let status_line = lines.next().unwrap_or_default();
-    // HTTP-version SP status-code SP [ reason-phrase ] (RFC 9112 section 4 paragraph 2).
+    // HTTP-version SP status-code SP [ reason-phrase ] (RFC 9112 section 4 paragraph 2), the second
+    // SP optional here: see the module documentation.
     let [
         b'H',
         b'T',
@@ -662,11 +814,15 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
         a @ b'0'..=b'9',
         b @ b'0'..=b'9',
         c @ b'0'..=b'9',
-        b' ',
-        reason @ ..,
+        tail @ ..,
     ] = status_line
     else {
         return Err(ClientError::BadStatusLine);
+    };
+    let reason = match tail {
+        [] => tail,
+        [b' ', reason @ ..] => reason,
+        _ => return Err(ClientError::BadStatusLine),
     };
     if !reason.iter().all(|&x| is_text(x)) {
         return Err(ClientError::BadStatusLine);
@@ -716,10 +872,15 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
     for (_, value) in &mut headers {
         *value = value.trim_matches([' ', '\t']).to_owned();
     }
+    let version = if *minor == b'0' {
+        Version::Http10
+    } else {
+        Version::Http11
+    };
     Ok(Head {
-        http10: *minor == b'0',
         folded,
         response: Response {
+            version,
             status,
             headers,
             body: Vec::new(),
@@ -746,19 +907,13 @@ fn body_phase(head: &Head, limits: &ClientLimits) -> Result<Phase, ClientError> 
         .map(|(_, v)| v.as_str())
         .collect();
     if headers.iter().any(|(n, _)| n == "transfer-encoding") {
-        if head.http10 || !lengths.is_empty() {
+        if head.response.version == Version::Http10 || !lengths.is_empty() {
             return Err(ClientError::ConflictingFraming);
         }
-        // A quoted parameter could hide a comma from the split below; no coding this client
-        // reads takes one.
-        if headers
-            .iter()
-            .any(|(n, v)| n == "transfer-encoding" && v.contains('"'))
-        {
-            return Err(ClientError::BadTransferEncoding);
-        }
-        let mut chunked = 0;
-        let mut last_is_chunked = None;
+        let mut chunked = false;
+        let mut other = false;
+        // A comma inside a quoted parameter splits a member here. One piece is then not a name, or a
+        // coding that is not `chunked`, so the response is refused all the same.
         for coding in members(headers, "transfer-encoding").filter(|m| !m.is_empty()) {
             let (name, parameters) = match coding.split_once(';') {
                 Some((name, _)) => (name.trim_end_matches([' ', '\t']), true),
@@ -771,26 +926,32 @@ fn body_phase(head: &Head, limits: &ClientLimits) -> Result<Phase, ClientError> 
             }
             // Names are case-insensitive (section 7 paragraph 2); chunked has no parameters
             // (section 7.1 paragraph 6) and is not applied twice (section 6.1 paragraph 4).
-            let is_chunked = name.eq_ignore_ascii_case("chunked");
-            if is_chunked {
-                chunked += 1;
-                if parameters || chunked > 1 {
+            if name.eq_ignore_ascii_case("chunked") {
+                if parameters || chunked {
                     return Err(ClientError::BadTransferEncoding);
                 }
+                chunked = true;
+            } else {
+                other = true;
             }
-            last_is_chunked = Some(is_chunked);
         }
-        return match last_is_chunked {
-            None => Err(ClientError::BadTransferEncoding),
-            Some(false) => Ok(Phase::UntilClose),
-            Some(true) => {
-                let chunked = ChunkedLimits {
-                    max_body: u64::try_from(limits.max_body).unwrap_or(u64::MAX),
-                    ..limits.chunked
-                };
-                Ok(Phase::Chunked(Box::new(ChunkedDecoder::new(chunked))))
-            }
-        };
+        // No TE was sent, so only chunked is acceptable (section 7.4 paragraph 6).
+        if other {
+            return Err(ClientError::UnsupportedTransferCoding);
+        }
+        if !chunked {
+            return Err(ClientError::BadTransferEncoding);
+        }
+        return Ok(Phase::Chunked(Box::new(ChunkedDecoder::new(
+            ChunkedLimits {
+                max_body: u64::try_from(limits.max_body).unwrap_or(u64::MAX),
+                max_size_line: limits.max_size_line,
+                max_chunk_ext_total: limits.max_chunk_ext_total,
+                max_trailer_total: limits.max_trailer_total,
+                max_trailer_fields: limits.max_trailer_fields,
+                max_chunk_overhead: limits.max_chunk_overhead,
+            },
+        ))));
     }
     if lengths.is_empty() {
         return Ok(Phase::UntilClose);
@@ -817,6 +978,8 @@ pub enum ExchangeError {
     Client(ClientError),
     /// The stream failed.
     Io(io::Error),
+    /// The callback given to [`exchange_with`] said to stop.
+    Cancelled,
 }
 
 impl fmt::Display for ExchangeError {
@@ -824,6 +987,7 @@ impl fmt::Display for ExchangeError {
         match self {
             Self::Client(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "transport: {e}"),
+            Self::Cancelled => f.write_str("cancelled by the caller"),
         }
     }
 }
@@ -833,6 +997,7 @@ impl core::error::Error for ExchangeError {
         match self {
             Self::Client(e) => Some(e),
             Self::Io(e) => Some(e),
+            Self::Cancelled => None,
         }
     }
 }
@@ -853,17 +1018,30 @@ impl From<io::Error> for ExchangeError {
 ///
 /// The whole request is written and flushed before anything is read. A read of zero octets is an
 /// orderly close ([`ClientConnection::finish`]), so a TLS stream must report an incomplete close as
-/// an error, not as zero (RFC 9112 section 9.8 paragraph 6). `Interrupted` is retried; every other
-/// error, `WouldBlock` and timeouts included, ends the connection. Timeouts are the stream's.
+/// an error, not as zero (RFC 9112 section 9.8 paragraph 6). `Interrupted` is retried. Every other
+/// error, `WouldBlock` and time-outs included, ends the connection as
+/// [`ClientConnection::abort`] does, so [`ClientConnection::response_started`] says whether any of a
+/// response had arrived.
+///
+/// **This call has no deadline.** The stream's time-outs bound one read or write, not their number:
+/// a server that sends an octet just inside each keeps it going until a size limit is reached. Use
+/// [`exchange_with`], or drive the connection with the sans-I/O calls, which give a caller full
+/// control of time.
+///
+/// If writing fails after the request head has left, the response is still read, since a server may
+/// refuse a request and close before it has the content (RFC 9112 section 9.5 paragraph 5). A
+/// complete response is then returned, on a connection that is not reused; without one the result is
+/// the error from writing. So a stream with a write time-out needs a read time-out as well.
 ///
 /// Check [`ClientConnection::is_reusable`] before using the stream again.
 ///
-/// Two things need the sans-I/O calls instead. A server that answers before it has read the request
-/// content and then stops reading is not heard: the write fails or times out first (RFC 9112
-/// section 9.5 paragraph 5 asks a client to watch while it sends). And octets that reach the stream
-/// while the connection is idle are not looked for before the next request is written, so a second
-/// response sent late would be taken for the next one, which section 9.2 paragraph 3 forbids: with
-/// a server that may do that, check the stream for waiting data before reusing it.
+/// Two things need the sans-I/O calls. A server that answers before it has read the request content,
+/// stops reading and keeps the connection open is heard only once a write fails, and never if the
+/// stream has no write time-out: section 9.5 paragraph 5 asks a client to watch while it sends. And
+/// octets that reach the stream while the connection is idle are not looked for before the next
+/// request is written (a `Read` cannot say what is waiting without blocking), so a second response
+/// sent late would be taken for the next one, which section 9.2 paragraph 3 forbids: with a server
+/// that may do that, check the stream for waiting data before reusing it.
 ///
 /// # Errors
 ///
@@ -874,28 +1052,112 @@ pub fn exchange<S: Read + Write + ?Sized>(
     stream: &mut S,
     spec: &RequestSpec<'_>,
 ) -> Result<Response, ExchangeError> {
+    exchange_with(connection, stream, spec, || ControlFlow::Continue(()))
+}
+
+/// [`exchange`] that the caller can stop: `check` is called before every write, flush and read, and
+/// [`ControlFlow::Break`] ends the exchange with [`ExchangeError::Cancelled`] and aborts the
+/// connection. A deadline is a `check` that looks at the clock. It is not called during a call into
+/// the stream, so the stream still needs time-outs of its own to bound each one; a deadline is then
+/// overrun by at most one of them.
+///
+/// ```
+/// use core::ops::ControlFlow;
+/// use std::io::Cursor;
+///
+/// use httpkit::client::{self, ClientConnection, ClientLimits, ExchangeError, RequestSpec};
+///
+/// let mut connection = ClientConnection::new(ClientLimits::default());
+/// let request = RequestSpec {
+///     method: "GET",
+///     target: "/",
+///     host: "example.org",
+///     headers: &[],
+///     body: b"",
+/// };
+/// // A real caller compares `std::time::Instant::now()` with its deadline here.
+/// let mut calls_left = 0;
+/// let mut stream = Cursor::new(Vec::new());
+/// let result = client::exchange_with(&mut connection, &mut stream, &request, || {
+///     if calls_left == 0 {
+///         return ControlFlow::Break(());
+///     }
+///     calls_left -= 1;
+///     ControlFlow::Continue(())
+/// });
+/// assert!(matches!(result, Err(ExchangeError::Cancelled)));
+/// assert!(!connection.is_reusable() && !connection.response_started());
+/// ```
+///
+/// # Errors
+///
+/// Those of [`exchange`], and [`ExchangeError::Cancelled`].
+pub fn exchange_with<S: Read + Write + ?Sized>(
+    connection: &mut ClientConnection,
+    stream: &mut S,
+    spec: &RequestSpec<'_>,
+    mut check: impl FnMut() -> ControlFlow<()>,
+) -> Result<Response, ExchangeError> {
     connection.send_request(spec)?;
-    let result = drive(connection, stream);
-    if matches!(result, Err(ExchangeError::Io(_))) {
-        connection.abandon();
+    let result = match send(connection, stream, &mut check) {
+        Ok(()) => receive(connection, stream, &mut check),
+        // The server may have answered and closed: listen, if it can have (section 9.2).
+        Err(ExchangeError::Io(error)) if connection.out_pos >= connection.out_head => {
+            match receive(connection, stream, &mut check) {
+                Ok(response) => {
+                    connection.closing = true;
+                    Ok(response)
+                }
+                Err(ExchangeError::Cancelled) => Err(ExchangeError::Cancelled),
+                Err(_) => Err(ExchangeError::Io(error)),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    if matches!(result, Err(ExchangeError::Io(_) | ExchangeError::Cancelled)) {
+        connection.abort();
     }
     result
 }
 
-fn drive<S: Read + Write + ?Sized>(
+fn proceed(check: &mut impl FnMut() -> ControlFlow<()>) -> Result<(), ExchangeError> {
+    match check() {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(()) => Err(ExchangeError::Cancelled),
+    }
+}
+
+/// Writes and flushes the queued request.
+fn send<S: Write + ?Sized>(
     connection: &mut ClientConnection,
     stream: &mut S,
+    check: &mut impl FnMut() -> ControlFlow<()>,
+) -> Result<(), ExchangeError> {
+    while !connection.pending_transmit().is_empty() {
+        proceed(check)?;
+        // In pieces, so that `check` is heard while a large request goes out.
+        let rest = connection.pending_transmit();
+        match stream.write(&rest[..rest.len().min(4096)]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+            Ok(n) => connection.advance_transmit(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    proceed(check)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Reads until the response is complete or refused.
+fn receive<S: Read + ?Sized>(
+    connection: &mut ClientConnection,
+    stream: &mut S,
+    check: &mut impl FnMut() -> ControlFlow<()>,
 ) -> Result<Response, ExchangeError> {
     let mut buf = [0; 4096];
     loop {
-        let n = connection.poll_transmit(&mut buf);
-        if n == 0 {
-            break;
-        }
-        stream.write_all(&buf[..n])?;
-    }
-    stream.flush()?;
-    loop {
+        proceed(check)?;
         let (fed, closed) = match stream.read(&mut buf) {
             Ok(0) => (connection.finish(), true),
             Ok(n) => (connection.feed(&buf[..n]).map(|_| ()), false),

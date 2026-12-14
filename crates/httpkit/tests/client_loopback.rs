@@ -7,6 +7,7 @@ mod client_common;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::ops::ControlFlow;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 use client_common::{FIXTURES, spec};
 use httpkit::client::{
     ClientConnection, ClientError, ClientLimits, ExchangeError, RequestSpec, Response, exchange,
+    exchange_with,
 };
 use httpkit::{Config, FileInfo, FileProvider, MemoryFiles, SafePath, Session};
 
@@ -635,10 +637,10 @@ fn an_early_answer_is_read_while_content_is_unsent_by_a_caller_that_takes_turns(
     server.join().unwrap();
 }
 
-/// `exchange` sends the whole request before it reads (RFC 9112 section 9.5 paragraph 5 asks a
-/// client to watch while sending: that takes the sans-I/O calls).
+/// `exchange` sends the whole request before it reads, so it hears an early answer from a server
+/// that stops reading only once the write fails (RFC 9112 section 9.5 paragraph 5).
 #[test]
-fn exchange_does_not_see_an_early_answer_when_the_server_stops_reading() {
+fn exchange_reads_an_early_answer_once_the_write_times_out() {
     let body = vec![0; UNBUFFERABLE];
     let request = RequestSpec {
         body: &body,
@@ -647,9 +649,38 @@ fn exchange_does_not_see_an_early_answer_when_the_server_stops_reading() {
     let (addr, done, server) = early_refusal();
     let mut stream = timed(connect(addr), STALL);
     let mut connection = client();
-    let error = exchange(&mut connection, &mut stream, &request).unwrap_err();
-    assert!(is_time_out(&error), "{error}");
+    let got = exchange(&mut connection, &mut stream, &request).unwrap();
+    assert_eq!(got.status, 413);
     assert!(!connection.is_reusable());
     done.send(()).unwrap();
+    server.join().unwrap();
+}
+
+/// Every read succeeds well inside the stream's time-out, so only the caller's own deadline ends
+/// this.
+#[test]
+fn a_deadline_in_exchange_with_ends_a_server_that_dribbles() {
+    let (addr, server) = serve(|mut stream| {
+        read_head(&mut stream);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nX: ").unwrap();
+        while stream.write_all(b"v").is_ok() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let mut stream = timed(connect(addr), STALL);
+    let mut connection = client();
+    let started = Instant::now();
+    let error = exchange_with(&mut connection, &mut stream, &spec("GET", "/"), || {
+        if started.elapsed() < STALL {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(error, ExchangeError::Cancelled), "{error}");
+    assert!(started.elapsed() < PATIENCE);
+    assert!(connection.response_started());
+    drop(stream);
     server.join().unwrap();
 }

@@ -6,6 +6,12 @@
   `Response`, `ClientError`) and `exchange` over a blocking `Read + Write` stream. One request at a time, strict
   response parsing with the framing of RFC 9112 6.3, bounded sizes. Obsolete line folding in a response is replaced by
   SP (RFC 9112 5.2) and ends the connection's reuse; the server still refuses it in a request.
+  Before release, after a consumer's trial: `abort` and `response_started` (nothing is completed after a reset);
+  `feed` and `finish` never fail while a complete response waits to be taken (`failure` shows the error);
+  `exchange_with` (a callback that can cancel, for deadlines); `RequestSpec::validate`; targets held to origin-form
+  exactly; every transfer coding but `chunked` refused; `ClientLimits` carries the chunked framing bounds itself, with
+  one body limit; `Response::version`; `pending_transmit` and `advance_transmit`; a status line with no SP after the
+  code is accepted; `exchange` reads an early answer after a failed write.
 - Request bodies, opt-in: `Session::set_body_policy(BodyPolicy::Drain(..))` frames `Content-Length` and chunked content,
   discards it, keeps the connection, answers `Expect`. The default is unchanged.
 - Conditional requests: `FileProvider::file_info` (defaulted) may supply `ETag` and modification time; `304` and `412`,

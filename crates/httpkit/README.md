@@ -67,27 +67,34 @@ let response = client::exchange(&mut connection, &mut tls_stream, &RequestSpec {
 if !connection.is_reusable() { /* close the stream */ }
 ```
 
-Without a blocking stream, drive it by hand: `send_request`, `poll_transmit` until it returns 0, `feed` what arrives,
-`finish` when the server closes, `poll_response`.
+Without a blocking stream, drive it by hand: `send_request`, `poll_transmit` until it returns 0 (or write from
+`pending_transmit` and call `advance_transmit`, with no copy), `feed` what arrives, `poll_response`. Call `finish` only
+for an orderly close; after a reset, an incomplete TLS close or a time-out call `abort`, which never completes a body,
+and ask `response_started` whether any of a response had arrived.
+
+**Deadlines.** A stream's time-outs bound one read, and a server that sends an octet at a time satisfies all of them.
+`exchange` therefore has no deadline. `exchange_with` takes a callback, called before every write, flush and read, that
+can cancel; with the sans-I/O calls the caller checks its clock between reads and calls `abort`.
 
 | Area | Behaviour |
 | --- | --- |
-| Request | The client writes `Host`, and `Content-Length` when there is content or the method is `POST`, `PUT` or `PATCH`. Targets are origin-form, or `*` with `OPTIONS`. Refused before anything is queued: a non-token method or field name, `CONNECT`, whitespace or controls in the target or host, controls or non-ASCII in a value, and the caller fields `Host`, `Content-Length`, `Transfer-Encoding`, `TE`, `Upgrade` or a `Connection` other than `close`. |
-| Framing | RFC 9112 6.3: none for `HEAD`, `1xx`, `204`, `304`; chunked; `Content-Length` (repeats must agree); otherwise to the close. `Transfer-Encoding` with `Content-Length` or on HTTP/1.0 is an error. A response cut short is an error, never a short body. Codings other than a final `chunked` are not undone. |
+| Request | The client writes `Host`, and `Content-Length` when there is content or the method is `POST`, `PUT` or `PATCH`. Targets are exactly origin-form (RFC 9112 3.2.1: `pchar`, `/`, `?` and complete `%XX`), or `*` with `OPTIONS`. `RequestSpec::validate` runs the same checks without sending. Refused before anything is queued: a non-token method or field name, `CONNECT`, anything else in a target, whitespace or controls in the host, controls or non-ASCII in a value, and the caller fields `Host`, `Content-Length`, `Transfer-Encoding`, `TE`, `Upgrade` or a `Connection` other than `close`. |
+| Framing | RFC 9112 6.3: none for `HEAD`, `1xx`, `204`, `304`; chunked; `Content-Length` (repeats must agree); otherwise to the close. `Transfer-Encoding` with `Content-Length` or on HTTP/1.0 is an error. A response cut short is an error, never a short body. `chunked` is the only transfer coding accepted: no `TE` is sent, so RFC 9112 7.4 allows no other. |
 | Interim | `1xx` responses are dropped, at most 8 by default; `101` is an error. |
-| Matching | Bytes that arrive when no response is due are an error: before the request head has been written out, or after the response. |
-| Strictness | CRLF only and no whitespace before the colon or before the first field line. |
+| Matching | Bytes that arrive when no response is due are an error: before the request head has been written out, or after the response. An error after a complete response is not returned until that response has been taken, so `feed(data)?` cannot lose it; `failure` shows it at once. |
+| Strictness | CRLF only and no whitespace before the colon or before the first field line. One tolerance: a status line may end straight after the code, without the SP a server must send (RFC 9112 4). |
 | Line folding | Each obs-fold in a response is replaced by one SP before the value is read, as RFC 9112 5.2 requires of a user agent, so framing is judged on the unfolded value. A response with a fold in any head ends the connection's reuse. Folded chunked trailers are refused. |
-| Reuse | `is_reusable` is false after `close` from either side, HTTP/1.0 without `keep-alive`, a close-delimited body, a folded head, `finish`, unsent content, or any error in a response. |
+| Reuse | `is_reusable` is false after `close` from either side, HTTP/1.0 without `keep-alive`, a close-delimited body, a folded head, `finish` or `abort`, unsent content, or any error in a response. |
 | Limits | `ClientLimits` (`docs/limits.md`): 16 KiB head, 64 fields, 65536 octets of content, 8 interim responses. |
 | Not built | TLS, timeouts, pipelining, redirects, retries, a connection pool, proxy requests, trailers (read and dropped), content decoding. |
 
 Over TLS, the stream must report an incomplete close as an error and not as end of file (RFC 9112 9.8), or a
 close-delimited body could be cut short unnoticed.
 
-`exchange` writes the whole request before it reads, and does not look for data already waiting on an idle stream.
-A caller that must hear an early refusal of a large request, or distrusts the server's framing across requests, drives the
-connection by hand (see the documentation of `exchange`).
+`exchange` writes the whole request before it reads. If the write fails after the head has left it still reads what the
+server said, so give a stream with a write time-out a read time-out too. It does not look for data already waiting on an
+idle stream. A caller that must hear an early refusal while the server keeps the connection open, or distrusts the
+server's framing across requests, drives the connection by hand (see the documentation of `exchange`).
 
 ## Sources
 

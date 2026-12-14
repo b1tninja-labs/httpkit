@@ -32,9 +32,15 @@ sections 4 and 5. The errata of RFC 9112 (two verified, three rejected) change n
 * A response is matched to a request only once the whole request head has been taken by `poll_transmit` (9.2). A server
   that refuses a head before it has all of it (an over-long request line, say) is reported as `UnsolicitedData`.
 * Stray CRLF after a response is refused too; 9.2 paragraph 3 allows discarding it but does not require that.
-* A final transfer coding other than `chunked` is read to the close and left applied (6.3 item 4).
-* A `Transfer-Encoding` value with a double quote is refused, so a quoted comma cannot make the last coding look like
-  `chunked`.
+* Every transfer coding but `chunked` is refused, with no option to accept one. The client sends no `TE` and refuses a
+  caller's, and 7.4 paragraph 6 says that then "the only acceptable transfer coding is chunked". 6.3 item 4 says how
+  long such a body is; it does not oblige a recipient to accept it, and section 6 paragraph 1 says the body is then not
+  the content. A quoted comma splits a member, and a piece is then not `chunked`, so it is refused either way.
+* A status line that ends straight after the code is accepted. Section 4 paragraph 9 obliges the server to send the SP;
+  it says nothing that obliges a recipient to refuse its absence, and paragraph 3 allows lenient parsing while warning
+  of response splitting where recipients differ. Here the code is three digits ending at the CRLF, no other reading of
+  the octets gives a different status or framing, and nothing else was relaxed (no HTAB, no repeated SP). RFC 9112 has
+  no erratum on section 4 (two verified errata, both editorial and elsewhere).
 * obs-text in a response field value is kept, one character per octet (RFC 9110 5.5 paragraph 4).
 
 ## Mutation sweep
@@ -140,3 +146,43 @@ kept after an I/O failure, idle data accepted, and unsent content not ending reu
   octets, and the DNS over HTTPS exchange uses canned octets from RFC 8484.
 * The loopback suite has been run on Windows only.
 * The seeded damage test is not coverage-guided fuzzing.
+
+## After the first consumer's trial (2026-12-13)
+
+A consumer prototyped against commit aba68df and reported seven things; the client was changed before release. Read
+again through primarysource: RFC 9112 sections 2.2, 2.3, 3.2, 4, 6, 7, 8, 9.2, 9.5 and 9.8 and its errata; RFC 9110
+sections 2.5, 4.1 and 10.1.4; RFC 3986 sections 2, 3.2.2, 3.3 and 3.4. RFC 9931, which now updates RFC 9112, is about
+optimistic protocol switching; the client sends neither `CONNECT` nor `Upgrade`.
+
+| Finding | Resolution | Tests (first) |
+|---|---|---|
+| A reset left no way to know whether a response had started | `response_started`, `abort`; `exchange` aborts on a stream failure, so `finish` then returns the error | `abort_never_completes_a_body_and_says_how_far_it_got` |
+| `feed(data)?` lost a response followed by junk | No error while a complete response waits; `failure` shows it | `a_complete_response_is_not_lost_to_what_follows_it` |
+| No deadline against an octet at a time | `exchange_with`, checked before every write, flush and read | `exchange_with_stops_a_server_that_sends_an_octet_at_a_time`, `a_deadline_in_exchange_with_ends_a_server_that_dribbles` |
+| A request could not be checked without sending | `RequestSpec::validate` | `validate_refuses_what_send_request_refuses` |
+| Loose targets | origin-form exactly | `a_target_holds_exactly_the_characters_of_origin_form` (all 128 ASCII octets, path and query) |
+| Other transfer codings left applied | refused (above) | `chunked_is_the_only_transfer_coding_accepted` |
+| `ClientLimits.chunked.max_body` dead | the framing bounds are fields of `ClientLimits` | `hostile_client_chunked_framing_limits_are_the_callers` |
+| No HTTP version on `Response` | `Response::version` | `the_response_says_which_version_it_is` |
+| A copy loop for one TLS write | `pending_transmit`, `advance_transmit` | `pending_transmit_is_borrowed_and_advanced_without_a_copy` |
+| `HTTP/1.1 200` refused | accepted (above) | `any_reason_phrase_and_minor_version_are_accepted` |
+
+Of the two limits of `exchange`: an early answer is now read when writing fails after the head has left. It is still not
+heard from a server that keeps the connection open and stops reading if the stream has no write time-out, and octets
+waiting on an idle connection are still not looked for: `Read` cannot say what is waiting without blocking, and
+`std::net` is not allowed in `src/`. Both take the sans-I/O calls.
+
+### Mutation sweep of the changed lines
+
+`cargo-mutants` 27.1.0 with `--in-diff` on the changed lines of `client.rs`, in a copy of the workspace outside the
+repository, running the three client suites with a 60 s time-out: 74 mutants, **57 caught, 10 did not compile, 7 timed
+out, 0 survived.** The time-outs are loops that cannot end: `pending_transmit` never empty (two), `poll_transmit`
+always 1, `feed` looping on `||`, `step` consuming nothing, and every write error retried (two).
+
+Hand-written, one at a time, 33 mutants: 31 fail a test and 2 hang (`feed` going on after a failure; no `check` before
+a read, where two tests failed before the hang). None survived. They removed or changed: the reset and the setting of
+`response_started`; `abort` keeping an earlier failure and telling an idle connection apart; the error held back while a
+response waits; `finish` ending reuse; each rule of the target; the status line's tail and the version; each refusal of
+a transfer coding; each of the six chunked limits; listening after a failed write, its guard, its end of reuse and its
+cancellation; the abort on cancel and on a stream failure; the piecewise write; each `check`; `Interrupted` and a write
+of nothing.

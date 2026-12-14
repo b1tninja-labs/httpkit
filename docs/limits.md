@@ -31,7 +31,8 @@ its CR and its LF (`docs/evidence-hostile.md`, `hostile.differential`). `parse_h
 
 ## `ClientLimits` (`client::ClientConnection`)
 
-Limits on what a server may send. At and one over are tested in `crates/httpkit/tests/hostile_client.rs`.
+Limits on what a server may send. At and one over are tested in `crates/httpkit/tests/hostile_client.rs`. None of
+them limits time: see `client::exchange_with` and `ClientConnection::abort`.
 
 | Field | Default | Meaning | Error, one over |
 |---|---|---|---|
@@ -39,7 +40,11 @@ Limits on what a server may send. At and one over are tested in `crates/httpkit/
 | `max_fields` | 64 | Most field lines in one head. A folded continuation line is part of the field line above it; `max_head` bounds it. | `TooManyFields` |
 | `max_body` | 65536 | Largest body in octets, however framed. A `Content-Length` over it is refused with the head. | `BodyTooLarge` |
 | `max_interim` | 8 | Most `1xx` responses before the final one. | `TooManyInterim` |
-| `chunked` | `ChunkedLimits::default()` | Bounds on chunked framing, as in the table above, except that its `max_body` is replaced by `max_body` here. | `Chunked(..)` |
+| `max_size_line` | 1024 | Longest chunk-size line (digits and extensions) in octets, without CRLF. | `Chunked(SizeLineTooLong)` |
+| `max_chunk_ext_total` | 4096 | Most extension octets in the whole body. | `Chunked(ExtensionsTooLarge)` |
+| `max_trailer_total` | 8192 | Most octets of trailer field lines, their CRLFs included. | `Chunked(TrailerTooLarge)` |
+| `max_trailer_fields` | 32 | Most trailer field lines. | `Chunked(TrailerTooManyFields)` |
+| `max_chunk_overhead` | 262144 | Most octets in a chunked body that are not chunk data. | `Chunked(OverheadExceeded)` |
 
 A chunked body of very small chunks can reach `max_chunk_overhead` before `max_body`: one-octet chunks cost five framing
 octets each, so the default 262144 allows about 52000 of them.

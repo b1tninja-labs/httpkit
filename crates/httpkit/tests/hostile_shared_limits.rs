@@ -253,15 +253,22 @@ fn hostile_limits_every_client_field_and_default_is_listed_in_docs() {
         max_fields,
         max_body,
         max_interim,
-        chunked,
+        max_size_line,
+        max_chunk_ext_total,
+        max_trailer_total,
+        max_trailer_fields,
+        max_chunk_overhead,
     } = ClientLimits::default();
-    assert_eq!(chunked, ChunkedLimits::default());
     let rows = [
         ("max_head", max_head.to_string()),
         ("max_fields", max_fields.to_string()),
         ("max_body", max_body.to_string()),
         ("max_interim", max_interim.to_string()),
-        ("chunked", "`ChunkedLimits::default()`".to_owned()),
+        ("max_size_line", max_size_line.to_string()),
+        ("max_chunk_ext_total", max_chunk_ext_total.to_string()),
+        ("max_trailer_total", max_trailer_total.to_string()),
+        ("max_trailer_fields", max_trailer_fields.to_string()),
+        ("max_chunk_overhead", max_chunk_overhead.to_string()),
     ];
     for (field, value) in &rows {
         let row = format!("| `{field}` | {value} |");
