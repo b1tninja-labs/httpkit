@@ -384,6 +384,11 @@ fn parse_request_line(
     let version = match version_s {
         "HTTP/1.1" => Version::Http11,
         "HTTP/1.0" => Version::Http10,
+        // A higher minor version of a major version this server implements is processed as the
+        // highest one it conforms to (RFC 9110 section 6.2, paragraph 8).
+        v if v.len() == 8 && v.starts_with("HTTP/1.") && matches!(v.as_bytes()[7], b'2'..=b'9') => {
+            Version::Http11
+        }
         v => {
             let b = v.as_bytes();
             let well_formed = b.len() == 8
@@ -428,18 +433,17 @@ fn check_framing(headers: &[(String, String)], version: Version) -> Result<(), P
         let codings: Vec<&str> = headers
             .iter()
             .filter(|(n, _)| n == "transfer-encoding")
-            .flat_map(|(_, v)| v.split(','))
-            .map(|c| c.trim_matches([' ', '\t']))
-            .filter(|c| !c.is_empty())
+            .flat_map(|(_, v)| crate::body::list_members(v))
             .collect();
         let chunked = |c: &str| {
             let name = c.split(';').next().unwrap_or(c);
             name.trim_end_matches([' ', '\t'])
                 .eq_ignore_ascii_case("chunked")
         };
-        let well_framed = codings.split_last().is_some_and(|(last, before)| {
-            last.eq_ignore_ascii_case("chunked") && !before.iter().any(|c| chunked(c))
-        });
+        let well_framed = codings.iter().all(|c| crate::body::is_transfer_coding(c))
+            && codings.split_last().is_some_and(|(last, before)| {
+                last.eq_ignore_ascii_case("chunked") && !before.iter().any(|c| chunked(c))
+            });
         return Err(if well_framed {
             ParseError::TransferEncodingUnsupported
         } else {
@@ -513,10 +517,17 @@ pub(crate) fn parse_unframed(head: &[u8], limits: &Limits) -> Result<Request, Pa
     {
         return Err(ParseError::BadByte);
     }
-    let text = core::str::from_utf8(body).map_err(|_| ParseError::BadByte)?;
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let field_lines: Vec<&str> = lines.collect();
+    // Lines are delimited as octets; text exists only for one delimited line at a time.
+    let mut rest = Some(body);
+    let mut lines = core::iter::from_fn(|| {
+        let current = rest?;
+        let found = current.windows(2).position(|w| w == b"\r\n");
+        rest = found.map(|end| &current[end + 2..]);
+        let line = found.map_or(current, |end| &current[..end]);
+        Some(core::str::from_utf8(line).map_err(|_| ParseError::BadByte))
+    });
+    let request_line = lines.next().unwrap_or(Ok(""))?;
+    let field_lines = lines.collect::<Result<Vec<&str>, _>>()?;
     if request_line.contains(['\r', '\n']) || field_lines.iter().any(|l| l.contains(['\r', '\n'])) {
         return Err(ParseError::BareCrOrLf);
     }

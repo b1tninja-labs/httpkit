@@ -396,9 +396,7 @@ fn every_version_form_that_is_not_one_zero_or_one_one_is_400_or_505() {
     for (v, want) in malformed {
         refused(&format!("version {v:?}"), &rl(v), *want);
     }
-    let unsupported = [
-        "0.9", "0.0", "0.1", "1.2", "1.9", "2.0", "2.1", "3.0", "9.9",
-    ];
+    let unsupported = ["0.9", "0.0", "0.1", "2.0", "2.1", "3.0", "9.9"];
     for v in unsupported {
         refused(
             &format!("version HTTP/{v}"),

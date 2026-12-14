@@ -128,11 +128,6 @@ fn invalid_heads() {
             505,
         ),
         (
-            "GET / HTTP/1.2\r\nHost: h\r\n\r\n",
-            VersionNotSupported,
-            505,
-        ),
-        (
             "GET / HTTP/0.9\r\nHost: h\r\n\r\n",
             VersionNotSupported,
             505,
@@ -326,4 +321,16 @@ fn default_limits_accept_8000_octet_request_line() {
     // RFC 9112 section 3, paragraph 5: support at least 8000 octets.
     let t = format!("GET /{} HTTP/1.1\r\nHost: h\r\n\r\n", "a".repeat(7900));
     assert!(p(&t).is_ok());
+}
+
+/// RFC 9110 section 6.2 paragraph 8: a higher minor version of HTTP/1 SHOULD be processed as 1.1,
+/// with everything 1.1 requires (here: `Host`).
+#[test]
+fn a_higher_minor_version_is_served_as_http_1_1() {
+    for v in ["HTTP/1.2", "HTTP/1.9"] {
+        let r = p(&format!("GET /x {v}\r\nHost: h\r\n\r\n")).unwrap();
+        assert_eq!(r.version, httpkit::Version::Http11, "{v}");
+        assert!(r.persistent, "{v}");
+        assert!(p(&format!("GET /x {v}\r\n\r\n")).is_err(), "{v} needs Host");
+    }
 }

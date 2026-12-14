@@ -124,7 +124,7 @@ fn res_dirs_there_is_no_listing_and_no_redirect() {
 }
 
 #[test]
-#[ignore = "res.dirs: needs a session.rs change, a directory request is 400 today"]
+
 fn res_dirs_a_trailing_slash_is_404() {
     let (missing, _) = run(&get("/missing", ""));
     for target in ["/dir/", "/missing/", "/a.txt/"] {
@@ -210,7 +210,7 @@ fn res_content_type_a_value_with_bad_octets_never_reaches_the_wire() {
 }
 
 #[test]
-#[ignore = "res.content-type: needs a session.rs change, the file follows the fallback 500"]
+
 fn res_content_type_the_fallback_500_is_the_whole_response() {
     let cfg = Config {
         content_types: splitting,

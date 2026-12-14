@@ -64,7 +64,15 @@ pub(crate) fn framing(req: &Request) -> Result<Framing, u16> {
         if !lengths.is_empty() || req.version == Version::Http10 {
             return Err(400);
         }
-        let codings: Vec<&str> = members(req, "transfer-encoding").collect();
+        let codings: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(n, _)| n == "transfer-encoding")
+            .flat_map(|(_, v)| list_members(v))
+            .collect();
+        if !codings.iter().all(|c| is_transfer_coding(c)) {
+            return Err(400);
+        }
         // Names are case-insensitive (section 7 paragraph 2). Chunked has no parameters (section
         // 7.1 paragraph 6), so only the bare name counts as the final coding.
         let Some((last, before)) = codings.split_last() else {
@@ -97,6 +105,75 @@ pub(crate) fn framing(req: &Request) -> Result<Framing, u16> {
         Ok(Some(0)) => Ok(Framing::Empty),
         Ok(Some(n)) => Ok(Framing::Length(n)),
         Ok(None) | Err(_) => Err(400),
+    }
+}
+
+/// The members of a list value: split at commas outside quoted strings.
+pub(crate) fn list_members(value: &str) -> Vec<&str> {
+    let (mut quoted, mut escaped, mut start) = (false, false, 0);
+    let mut out = Vec::new();
+    for (at, b) in value.bytes().enumerate() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b',' if !quoted => {
+                out.push(&value[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&value[start..]);
+    out.into_iter()
+        .map(|m| m.trim_matches([' ', '\t']))
+        .filter(|m| !m.is_empty())
+        .collect()
+}
+
+/// `token *( OWS ";" OWS token BWS "=" BWS ( token / quoted-string ) )` (RFC 9110 section 10.1.4).
+pub(crate) fn is_transfer_coding(member: &str) -> bool {
+    fn token(s: &str) -> Option<&str> {
+        let end = s
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)))
+            .unwrap_or(s.len());
+        (end > 0).then(|| &s[end..])
+    }
+    fn quoted(s: &str) -> Option<&str> {
+        let mut bytes = s.strip_prefix('"')?.bytes().enumerate();
+        while let Some((at, b)) = bytes.next() {
+            match b {
+                b'"' => return Some(&s[at + 2..]),
+                b'\\' => {
+                    bytes.next()?;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let ows = [' ', '\t'];
+    let Some(mut rest) = token(member) else {
+        return false;
+    };
+    loop {
+        rest = rest.trim_start_matches(ows);
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(after) = rest
+            .strip_prefix(';')
+            .and_then(|r| token(r.trim_start_matches(ows)))
+            .and_then(|r| r.trim_start_matches(ows).strip_prefix('='))
+        else {
+            return false;
+        };
+        let value = after.trim_start_matches(ows);
+        let Some(next) = quoted(value).or_else(|| token(value)) else {
+            return false;
+        };
+        rest = next;
     }
 }
 

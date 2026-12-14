@@ -113,6 +113,11 @@ pub(crate) struct StatusLine {
 }
 
 impl StatusLine {
+    /// RFC 9110 section 15.2.1.
+    pub(crate) const CONTINUE: Self = Self {
+        code: 100,
+        reason: "Continue",
+    };
     /// RFC 9110 section 15.4.5.
     pub(crate) const NOT_MODIFIED: Self = Self {
         code: 304,

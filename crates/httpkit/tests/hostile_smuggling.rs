@@ -390,7 +390,6 @@ fn target_abuse_is_never_served_and_never_reaches_the_file_system() {
         "/..%5Cx",
         "/boot%5c..%5cx",
         "/boot\\..\\x",
-        "/x/",
         "//x",
         "///x",
         "/x%00",

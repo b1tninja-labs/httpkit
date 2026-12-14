@@ -34,7 +34,7 @@ memory, not time.
 | Area | Behaviour |
 | --- | --- |
 | Methods | `GET`, `HEAD`. Known other methods (`POST PUT DELETE CONNECT OPTIONS TRACE PATCH`) get 405 with `Allow: GET, HEAD`; any other token gets 501; a non-token gets 400. |
-| Versions | `HTTP/1.1` and `HTTP/1.0`. Another well-formed `HTTP/d.d` gets 505; malformed gets 400. The response always says `HTTP/1.1`. |
+| Versions | `HTTP/1.1` and `HTTP/1.0`. A higher `HTTP/1.x` minor version is served as 1.1; another well-formed `HTTP/d.d` gets 505; malformed gets 400. The response always says `HTTP/1.1`. |
 | Targets | origin-form and `http://` absolute-form. Absolute-form wins over `Host` (RFC 9112 3.2.2). `*`, authority-form, `https://`, userinfo, fragments, backslashes, raw non-ASCII, bad `%XX` get 400. Empty path in absolute-form becomes `/`. |
 | Host | HTTP/1.1 requires exactly one valid `Host` (400 otherwise, RFC 9112 3.2). Host is validated, never used for routing. Stricter than RFC 3986: non-empty, no percent-encoding, no IPv6 zone id, no `IPvFuture`, port `1*DIGIT` within 16 bits. |
 | Limits | Defaults: request line 8192, field line 8192, 64 fields, 16 KiB head. 414 for a long request line or target (501 when the method alone is longer than the limit), 431 for the rest. RFC 9112 3 recommends supporting at least 8000 for the request line. Input buffering is capped at `max_head + 1`; `feed` returns a short count when full. |

@@ -481,7 +481,7 @@ impl<P: FileProvider> Session<P> {
             }
             // Never waits for content (paragraph 16). Content is taken up again once this has
             // been written.
-            self.head = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+            self.head = encode_status_head(StatusLine::CONTINUE, &[]).unwrap_or_default();
             self.head_pos = 0;
         }
         self.incoming = Some(Incoming { req, content });
@@ -594,15 +594,20 @@ impl<P: FileProvider> Session<P> {
         if let Some(d) = date_text {
             all.push(("Date", d));
         }
-        let head = encode_status_head(status, &all).unwrap_or_else(|_| {
-            // Unreachable by construction (all values are generated here); fail closed.
-            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .to_vec()
+        let head = encode_status_head(status, &all);
+        // A provider entity tag or a content type the writer refuses: answer 500 with no content
+        // and close, and send none of the file.
+        let refused = head.is_err();
+        self.head = head.unwrap_or_else(|_| {
+            encode_status_head(
+                Status::InternalServerError.into(),
+                &[("Content-Length", "0"), ("Connection", "close")],
+            )
+            .unwrap_or_default()
         });
-        self.head = head;
         self.head_pos = 0;
-        self.body = body.filter(|b| b.remaining > 0);
-        if close {
+        self.body = body.filter(|b| !refused && b.remaining > 0);
+        if close || refused {
             self.close_after = true;
         }
     }
@@ -613,15 +618,24 @@ impl<P: FileProvider> Session<P> {
     fn respond(&mut self, req: &Request) {
         let head_only = req.method == Method::Head;
         let close = !req.persistent;
-        let Ok(path) = sanitize_path(&req.path) else {
-            self.simple(Status::BadRequest, &[], true, head_only);
-            return;
-        };
         let keep_alive_hdr = !close && req.version == Version::Http10;
         let mut extra: Vec<(&str, String)> = Vec::new();
         if keep_alive_hdr {
             extra.push(("Connection", "keep-alive".to_owned()));
         }
+        let Ok(path) = sanitize_path(&req.path) else {
+            // A directory request: one trailing "/" on an otherwise good path.
+            let directory = req
+                .path
+                .strip_suffix('/')
+                .is_some_and(|p| p.len() > 1 && sanitize_path(p).is_ok());
+            if directory {
+                self.simple(Status::NotFound, &extra, close, head_only);
+            } else {
+                self.simple(Status::BadRequest, &[], true, head_only);
+            }
+            return;
+        };
         let mut info = match self.provider.file_info(&path) {
             Ok(Some(i)) => i,
             Ok(None) => {

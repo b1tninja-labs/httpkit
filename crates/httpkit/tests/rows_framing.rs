@@ -89,7 +89,7 @@ fn smug_te_obfuscation_every_listed_variant_has_one_answer() {
 }
 
 #[test]
-#[ignore = "smug.te-obfuscation: needs request.rs and body.rs, members before chunked are not checked"]
+
 fn smug_te_obfuscation_a_member_outside_the_grammar_is_400() {
     for fields in [
         "Transfer-Encoding: gzip x, chunked\r\n",

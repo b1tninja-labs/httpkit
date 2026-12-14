@@ -175,7 +175,7 @@ fn corpus() {
             "\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n",
             400,
         ),
-        ("unknown version", "GET / HTTP/1.9\r\nHost: h\r\n\r\n", 505),
+        ("unknown version", "GET / HTTP/2.0\r\nHost: h\r\n\r\n", 505),
         (
             "POST with body",
             "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 37\r\n\r\n",
