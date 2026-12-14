@@ -214,12 +214,18 @@ fn partial_head_is_closed_after_the_head_timeout() {
         o.idle_timeout = Duration::from_secs(60);
     });
     let mut c = srv.client();
+    let sent = Instant::now();
     c.send(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n");
-    let took = c.expect_closed(5 * SECOND);
+    let r = c.response(false);
+    assert_eq!(r.status, 408);
+    assert_eq!(r.header("connection").as_deref(), Some("close"));
+    let took = sent.elapsed();
     assert!(
         took >= Duration::from_millis(200),
         "closed too early: {took:?}"
     );
+    c.expect_closed(5 * SECOND);
+    assert!(srv.finish().contains(" closed: head timeout"));
 }
 
 #[test]
@@ -237,11 +243,13 @@ fn a_trickling_head_does_not_extend_the_head_timeout() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
-        if start_t.elapsed() > Duration::from_millis(1500) {
+        // Stop inside the drain that follows the 408: writing to a fully closed connection would
+        // reset it and could destroy the answer (RFC 9112 section 9.6 paragraph 9).
+        if start_t.elapsed() > Duration::from_millis(600) {
             break;
         }
     }
-    c.expect_closed(5 * SECOND);
+    assert_eq!(c.response(false).status, 408);
     assert!(start_t.elapsed() < Duration::from_millis(2500));
 }
 

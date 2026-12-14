@@ -297,11 +297,6 @@ fn framing_ambiguity_is_refused_and_nothing_behind_it_is_answered() {
         ("HTTP/0.9 simple request", "GET /x\r\n\r\n", 400),
         ("HTTP/2 preface", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 501),
         (
-            "TLS ClientHello",
-            "\u{16}\u{3}\u{1}\u{2}\u{0}\u{1}\u{0}\u{1}\u{fc}\u{3}\u{3}\r\n\r\n",
-            400,
-        ),
-        (
             "method CONNECT authority-form",
             "CONNECT h:80 HTTP/1.1\r\nHost: h:80\r\n\r\n",
             405,

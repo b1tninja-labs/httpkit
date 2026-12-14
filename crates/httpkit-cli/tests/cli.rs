@@ -128,8 +128,9 @@ fn help_and_version() {
         "help must say a non-loopback address is explicit"
     );
     assert!(
-        out.contains("no 408"),
-        "help must document that timeouts close"
+        out.contains("answered\n                          408")
+            && out.contains("closed without a response"),
+        "help must document what each timeout does"
     );
     assert_eq!(exec(&["serve", "--help"], b"").1, out);
     assert_eq!(exec(&["-h"], b"").0, 0);

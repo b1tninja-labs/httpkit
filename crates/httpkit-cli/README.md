@@ -38,10 +38,12 @@ decided by `httpkit::Session`.
   picks a free port; the line `listening on ADDR` on stdout always carries the real one.
 - One thread per connection, at most `--max-connections` (default 64). A connection over the cap is closed
   immediately, unanswered.
-- **Timeouts close the connection; no 408 is sent.** The session has no way to inject a response of its own, and
-  writing one around it could interleave with its output. A request head not complete `--head-timeout` seconds
-  (default 10) after its first byte, or a keep-alive connection silent for `--idle-timeout` seconds (default 30), is
-  closed. The idle timeout is also the limit for one blocked write. Seconds may be fractional (`0.5`).
+- **Timeouts.** A request head not complete `--head-timeout` seconds (default 10) after its first byte is answered
+  `408` and the connection closes. A keep-alive connection silent for `--idle-timeout` seconds (default 30) is closed
+  without a response. The idle timeout is also the limit for one blocked write. Seconds may be fractional (`0.5`).
+  The decisions are the library's (`Session::on_time`); this program supplies the clock.
+- **Closing** is staged: the write side is shut down, then input is read and dropped until the peer closes, for at
+  most half a second or 64 KiB. A connection that begins with a TLS handshake record is closed without a response.
 - `--max-seconds N` stops the server after N seconds and closes open connections.
 - One log line per request on stderr, unless `--quiet`: `peer method target status`. The target is percent-escaped and
   truncated; headers and payload are never logged. Requests the library refuses are logged too, with the status the
@@ -82,8 +84,7 @@ served directory can swap a path component for a link. Serve a directory only yo
 
 - Blocking I/O, thread per connection, no TLS (compose the core with a TLS library in your own program for that).
 - A slow reader can hold a thread: each write may block for up to `--idle-timeout`, and a transfer has no total limit.
-  A pipelined request whose head is partly buffered when a response ends is covered by the idle timeout until its next
-  byte arrives and by the head timeout after that.
+  A pipelined request whose head is partly buffered when a response ends is under the head timeout from that moment.
 - Filenames containing a literal `%`, a `:`, trailing dots or spaces, or Windows device names cannot be served (the
   library's path sandbox refuses them).
 - Request bodies are never read: a positive `Content-Length` is a 400 and closes the connection.

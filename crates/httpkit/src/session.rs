@@ -6,22 +6,28 @@
 //!    output first and feed the rest later.
 //! 2. `while session.has_output() { let n = session.poll_transmit(&mut buf)?; write(&buf[..n]); }`
 //! 3. If [`Session::should_close`] is true, close the connection once the output is written.
+//!    [`Session::close_stage`] says how, in stages; report the peer's end of stream with
+//!    [`Session::peer_closed`].
+//! 4. To limit time, call [`Session::on_time`] after each of the steps above, then wait no longer
+//!    than [`Session::next_deadline`] says and call `on_time` again.
 //!
 //! Request content is refused unless [`Session::set_body_policy`] says otherwise. Under
 //! [`BodyPolicy::Drain`] it is read and thrown away through the same [`Session::feed`]; while a
 //! body is arriving there is no output (beyond a `100 Continue`), so keep feeding.
 //!
 //! Requests on one connection are answered strictly in order (RFC 9112 section 9.3.2); a second
-//! request is not parsed until the first response has been fully handed out. Callers must apply
-//! their own idle and total timeouts: a client that never finishes a head, or the content it
-//! announced, is simply waited for.
+//! request is not parsed until the first response has been fully handed out. Time limits are the
+//! caller's to drive: a session that is never told the time waits for ever for a client that does
+//! not finish a head, or the content it announced.
 
+use core::time::Duration;
 use std::io;
 
 use crate::body::{BodyPolicy, Expectation, Framing, expectation, framing};
 use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
 use crate::cond::{CondOutcome, EntityTag, Validators, evaluate_preconditions};
 use crate::date::format_http_date;
+use crate::lifecycle::{CloseReason, CloseStage, Deadline, DeadlineKind, Timeouts, rate_deadline};
 use crate::provider::FileProvider;
 use crate::range::{RangeOutcome, evaluate_range};
 use crate::request::{
@@ -29,6 +35,16 @@ use crate::request::{
 };
 use crate::response::{Status, StatusLine, encode_status_head};
 use crate::sandbox::{SafePath, sanitize_path};
+
+/// The first octet of a TLS record of content type `handshake(22)` (RFC 9846 section 5.1), which is
+/// no `tchar` and so can begin no request (RFC 9931 section 6.1).
+const TLS_HANDSHAKE: u8 = 22;
+
+/// RFC 9110 section 15.5.9.
+const REQUEST_TIMEOUT: StatusLine = StatusLine {
+    code: 408,
+    reason: "Request Timeout",
+};
 
 /// Chooses the `Content-Type` for a file. A plain function so [`Config`] stays `Copy`.
 pub type ContentTypeFn = fn(&SafePath) -> &'static str;
@@ -77,6 +93,8 @@ enum Content {
 }
 
 /// One HTTP connection.
+// Each flag records an independent fact about the two directions of the stream.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Session<P> {
     provider: P,
     cfg: Config,
@@ -90,6 +108,20 @@ pub struct Session<P> {
     close_after: bool,
     closed: bool,
     now: Option<u64>,
+    timeouts: Timeouts,
+    body_window: Option<usize>,
+    /// Whether any byte has arrived.
+    received: bool,
+    /// The peer has closed its side.
+    eof: bool,
+    /// Nothing is left to do but close the transport.
+    done: bool,
+    reason: Option<CloseReason>,
+    /// What was being waited for at the last look, and since when (`None` until told the time).
+    waiting: Option<DeadlineKind>,
+    since: Option<Duration>,
+    body_received: u64,
+    drained: u64,
 }
 
 impl<P: FileProvider> Session<P> {
@@ -109,6 +141,16 @@ impl<P: FileProvider> Session<P> {
             close_after: false,
             closed: false,
             now: None,
+            timeouts: Timeouts::default(),
+            body_window: None,
+            received: false,
+            eof: false,
+            done: false,
+            reason: None,
+            waiting: Some(DeadlineKind::Idle),
+            since: None,
+            body_received: 0,
+            drained: 0,
         }
     }
 
@@ -129,6 +171,19 @@ impl<P: FileProvider> Session<P> {
         self.body_policy = policy;
     }
 
+    /// Sets the time limits (default: [`Timeouts::default`]). They act only through
+    /// [`Session::on_time`], except [`Timeouts::drain_bytes`], which [`Session::feed`] applies.
+    pub fn set_timeouts(&mut self, timeouts: Timeouts) {
+        self.timeouts = timeouts;
+    }
+
+    /// Bounds the input held while request content is arriving (default: the bound for a head,
+    /// `max_head + 1`; 0 is taken as 1). [`Session::feed`] takes no more than fits. Bytes that
+    /// arrived together with the head are held up to the head's bound.
+    pub fn set_body_window(&mut self, bytes: usize) {
+        self.body_window = Some(bytes.max(1));
+    }
+
     fn sending(&self) -> bool {
         self.head_pos < self.head.len() || self.body.is_some()
     }
@@ -145,17 +200,166 @@ impl<P: FileProvider> Session<P> {
         self.closed || (self.close_after && !self.sending())
     }
 
+    /// What to do with the transport now.
+    #[must_use]
+    pub fn close_stage(&self) -> CloseStage {
+        if self.done {
+            CloseStage::Close
+        } else if self.should_close() {
+            CloseStage::HalfClose
+        } else if self.close_after {
+            CloseStage::Flush
+        } else {
+            CloseStage::Open
+        }
+    }
+
+    /// Why the session ended the connection, if it did so of its own accord.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        self.reason
+    }
+
+    /// Reports end of stream from the peer. Call it once every byte read before it has been fed.
+    ///
+    /// A half-close does not say the peer has lost interest (RFC 9112 section 9.6 paragraph 12), so
+    /// requests already received are still answered. A request cut short is answered `400` (section
+    /// 8 paragraph 1 allows an error response) and the connection closes.
+    pub fn peer_closed(&mut self) {
+        self.eof = true;
+        self.settle();
+    }
+
+    /// The nearest limit in time, as of the last [`Session::on_time`]; `None` when there is none, or
+    /// when the session has moved on since and has not been told the time again.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Deadline> {
+        let kind = self.waiting_for()?;
+        // `sync` clears this whenever what is waited for changes.
+        let since = self.since?;
+        let t = &self.timeouts;
+        let (limit, rate) = match kind {
+            DeadlineKind::Idle => (t.idle, None),
+            DeadlineKind::Head => (t.head, Some((self.inbuf.len() as u64, t.min_head_rate))),
+            DeadlineKind::Body => (t.body, Some((self.body_received, t.min_body_rate))),
+            DeadlineKind::WriteStall => (t.write_stall, None),
+            DeadlineKind::Drain => (t.drain, None),
+        };
+        let total = limit.and_then(|d| since.checked_add(d));
+        let slow = rate.and_then(|(bytes, rate)| rate_deadline(since, t.rate_grace, bytes, rate));
+        let at = total.into_iter().chain(slow).min()?;
+        Some(Deadline { kind, at })
+    }
+
+    /// Tells the session the time, on a clock of the caller's choosing that never goes back, and
+    /// acts on a deadline that has passed: see [`Timeouts`] for what each one does. Time spent
+    /// waiting is counted from the first call that sees the session waiting.
+    pub fn on_time(&mut self, now: Duration) {
+        self.since.get_or_insert(now);
+        let Some(deadline) = self.next_deadline() else {
+            return;
+        };
+        if now < deadline.at {
+            return;
+        }
+        match deadline.kind {
+            DeadlineKind::Idle => {
+                self.reason = Some(CloseReason::IdleTimeout);
+                self.closed = true;
+            }
+            DeadlineKind::Head => self.time_out(CloseReason::HeadTimeout),
+            DeadlineKind::Body => self.time_out(CloseReason::BodyTimeout),
+            DeadlineKind::WriteStall => {
+                self.reason = Some(CloseReason::WriteStalled);
+                self.abort();
+            }
+            DeadlineKind::Drain => self.done = true,
+        }
+        self.sync();
+        self.since.get_or_insert(now);
+    }
+
+    /// `408` and close for a request that did not arrive (RFC 9110 section 15.5.9).
+    fn time_out(&mut self, reason: CloseReason) {
+        self.reason = Some(reason);
+        let head_only = self.pending_is_head();
+        self.refuse(REQUEST_TIMEOUT, &[], head_only);
+    }
+
+    /// Whether the request still arriving is a `HEAD`.
+    fn pending_is_head(&self) -> bool {
+        self.incoming.as_ref().map_or_else(
+            || self.inbuf.starts_with(b"HEAD "),
+            |i| i.req.method == Method::Head,
+        )
+    }
+
+    fn waiting_for(&self) -> Option<DeadlineKind> {
+        Some(match self.close_stage() {
+            CloseStage::Close => return None,
+            CloseStage::HalfClose => DeadlineKind::Drain,
+            _ if self.sending() => DeadlineKind::WriteStall,
+            _ if self.incoming.is_some() => DeadlineKind::Body,
+            _ if !self.inbuf.is_empty() => DeadlineKind::Head,
+            _ => DeadlineKind::Idle,
+        })
+    }
+
+    /// Restarts the count when what is being waited for has changed.
+    fn sync(&mut self) {
+        let waiting = self.waiting_for();
+        if waiting != self.waiting {
+            self.waiting = waiting;
+            self.since = None;
+        }
+    }
+
+    /// Ends the connection if the peer has closed and nothing more can be answered.
+    fn settle(&mut self) {
+        if self.eof && !self.sending() {
+            let cut_short = self.incoming.is_some() || !self.inbuf.is_empty();
+            if cut_short && !self.closed && !self.close_after {
+                self.reason = Some(CloseReason::IncompleteRequest);
+                let head_only = self.pending_is_head();
+                self.refuse(Status::BadRequest, &[], head_only);
+            } else {
+                self.abort();
+            }
+        }
+        self.sync();
+    }
+
     /// Feeds received bytes; returns how many were taken. Input after the connection has been
     /// marked for closing is discarded (and counted as taken).
     pub fn feed(&mut self, data: &[u8]) -> usize {
         if self.closed || self.close_after {
+            if self.close_stage() == CloseStage::HalfClose {
+                self.drained = self.drained.saturating_add(data.len() as u64);
+                if self.drained > self.timeouts.drain_bytes {
+                    self.done = true;
+                }
+            }
             return data.len();
         }
-        let cap = self.cfg.limits.max_head.saturating_add(1);
+        if !self.received && !data.is_empty() {
+            self.received = true;
+            // RFC 9112 section 9.7 paragraph 2: a TLS client speaks first, with a ClientHello.
+            if data[0] == TLS_HANDSHAKE {
+                self.reason = Some(CloseReason::TlsOnPlainPort);
+                self.abort();
+                return data.len();
+            }
+        }
+        let head_cap = self.cfg.limits.max_head.saturating_add(1);
+        let cap = match self.body_window {
+            Some(window) if self.incoming.is_some() => window,
+            _ => head_cap,
+        };
         let room = cap.saturating_sub(self.inbuf.len());
         let take = room.min(data.len());
         self.inbuf.extend_from_slice(&data[..take]);
         self.advance();
+        self.settle();
         take
     }
 
@@ -281,6 +485,7 @@ impl<P: FileProvider> Session<P> {
             self.head_pos = 0;
         }
         self.incoming = Some(Incoming { req, content });
+        self.body_received = 0;
         if !self.sending() {
             self.drain_content();
         }
@@ -305,6 +510,7 @@ impl<P: FileProvider> Session<P> {
         };
         match step {
             Ok((n, done)) => {
+                self.body_received = self.body_received.saturating_add(n as u64);
                 self.inbuf.drain(..n);
                 if done {
                     self.respond(&incoming.req);
@@ -344,6 +550,7 @@ impl<P: FileProvider> Session<P> {
     fn refuse(&mut self, status: impl Into<StatusLine>, extra: &[(&str, String)], head_only: bool) {
         self.simple(status, extra, true, head_only);
         self.inbuf.clear();
+        self.incoming = None;
     }
 
     /// Queues a small text response.
@@ -604,11 +811,18 @@ impl<P: FileProvider> Session<P> {
                 self.advance();
             }
         }
+        if n > 0 {
+            self.since = None;
+        }
+        self.settle();
         Ok(n)
     }
 
+    /// Ends the connection now: nothing more is sent or read.
     fn abort(&mut self) {
         self.closed = true;
+        self.done = true;
+        self.incoming = None;
         self.head.clear();
         self.head_pos = 0;
         self.body = None;
