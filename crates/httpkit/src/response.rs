@@ -94,11 +94,12 @@ impl std::error::Error for ResponseError {}
 
 /// Serialises `HTTP/1.1 <code> <reason>`, the headers and the empty line. Names must be tokens;
 /// values must contain only printable ASCII, SP and HTAB, so a value derived from a request can
-/// never split the response (RFC 9112 section 11.1).
+/// never split the response (RFC 9112 section 11.1). `Content-Length` together with
+/// `Transfer-Encoding` is refused (RFC 9112 section 6.2 paragraph 2).
 ///
 /// # Errors
 ///
-/// Returns [`ResponseError`] on an unsafe name or value.
+/// Returns [`ResponseError`] on an unsafe name or value, or on both framing fields.
 pub fn encode_head(status: Status, headers: &[(&str, &str)]) -> Result<Vec<u8>, ResponseError> {
     encode_status_head(status.into(), headers)
 }
@@ -147,6 +148,12 @@ pub(crate) fn encode_status_head(
     status: StatusLine,
     headers: &[(&str, &str)],
 ) -> Result<Vec<u8>, ResponseError> {
+    let has = |name: &str| headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+    if has("content-length") && has("transfer-encoding") {
+        return Err(ResponseError(
+            "Content-Length with Transfer-Encoding".to_owned(),
+        ));
+    }
     let mut out = format!("HTTP/1.1 {} {}\r\n", status.code, status.reason);
     for (n, v) in headers {
         let name_ok = !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');

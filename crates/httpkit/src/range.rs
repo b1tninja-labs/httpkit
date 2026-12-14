@@ -38,6 +38,12 @@ fn digits(s: &str) -> Option<u64> {
     Some(v)
 }
 
+/// Whether the numeral `a` is smaller than the numeral `b`, at any length. Both are ASCII digits.
+fn numeral_below(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+    (a.len(), a) < (b.len(), b)
+}
+
 /// Evaluates a `Range` field value against a representation of `len` octets. Pass `None` when the
 /// request has no `Range`, has more than one `Range` field line, or is not a `GET`.
 #[must_use]
@@ -73,23 +79,22 @@ pub fn evaluate_range(header: Option<&str>, len: u64) -> RangeOutcome {
             },
         };
     }
-    let Some((first, last)) = set.split_once('-') else {
+    let Some((first_text, last_text)) = set.split_once('-') else {
         return RangeOutcome::Full;
     };
-    let Some(first) = digits(first) else {
+    let Some(first) = digits(first_text) else {
         return RangeOutcome::Full;
     };
-    let last = if last.is_empty() {
+    let last = if last_text.is_empty() {
         None
     } else {
-        match digits(last) {
-            Some(l) => Some(l),
-            None => return RangeOutcome::Full,
+        match digits(last_text) {
+            // last-pos below first-pos is invalid (section 14.1.1, paragraph 6). The numerals are
+            // compared as text: two that both saturate would otherwise look equal.
+            Some(l) if !numeral_below(last_text, first_text) => Some(l),
+            _ => return RangeOutcome::Full,
         }
     };
-    if last.is_some_and(|l| l < first) {
-        return RangeOutcome::Full; // invalid int-range (section 14.1.1, paragraph 6)
-    }
     if first >= len {
         return RangeOutcome::Unsatisfiable;
     }
