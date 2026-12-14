@@ -26,6 +26,14 @@
 - `httpkit serve` takes its timeouts from the library: a head timeout now answers `408` before closing, a client that closes
   its side in the middle of a request is answered `400`, and every close after a response is staged.
 
+- `sandbox`: `PathProfile` (`Portable` default, `Posix`, `Windows`), `Alias`, `sanitize_path_with`; `sanitize_path` accepts
+  what it did.
+- **Behaviour changes:** a directory request (`/dir/`) is `404`, not `400`; `HTTP/1.2` to `HTTP/1.9` are served as `1.1`,
+  not `505` (RFC 9110 6.2 paragraph 8); a `Transfer-Encoding` member that is not a `transfer-coding` is `400`;
+  `encode_head` refuses `Content-Length` with `Transfer-Encoding`; a reversed `Range` with both numbers past 64 bits is
+  ignored, not `416`.
+- Fix: a header the writer refused (content type or entity tag) got a `500` head followed by the file.
+
 ## 0.1.0 (2026-12-05)
 
 First usable version: the sans-I/O HTTP/1.1 server core extracted from `pxekit-http` and hardened.

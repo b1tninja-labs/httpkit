@@ -35,6 +35,10 @@ The moved code is byte-identical to `pxekit-http` `main` (085c63e) apart from `C
 4. **Unreleased 0.2.0** (not in 0.1.0): preconditions are evaluated (`If-Match: "x"` is 412, `If-None-Match: *` is 304,
    even with no validators), and a `Transfer-Encoding` whose final coding is not a single `chunked` is 400 where
    `pxekit-http` answers 501 (its "TE identity", "TE empty value", "TE twice" and `xchunked` cases).
+5. Further unreleased changes a `Session` user will see: `/dir/` is 404 (was 400 and close); `HTTP/1.2` to `HTTP/1.9` are
+   served as 1.1 (were 505); a first octet of 22 closes without a response (was 400); a `Transfer-Encoding` member that is
+   not a `transfer-coding` is 400. All public API additions are additive: `Timeouts` and the `Session` timing methods,
+   `PathProfile`, `sanitize_path_with`, `FileInfo`, `FileProvider::file_info` (defaulted), `set_body_policy`, `client`.
 
 Since that commit, httpkit has 205 tests (not 94).
 
