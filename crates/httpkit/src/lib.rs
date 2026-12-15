@@ -8,12 +8,16 @@
 //! chunks content of [unknown length](FileInfo::unknown_length), and maps
 //! request targets through a path sandbox. See `PLAN.md` for scope, `README.md` for the behaviours
 //! and limits, and `ROADMAP.md` for the obligation matrix.
+//!
+//! [`conn`] is the general connection: any method, streamed request content, and a response the
+//! program writes.
 
 pub mod body;
 pub mod chunked;
 pub mod chunked_out;
 pub mod client;
 pub mod cond;
+pub mod conn;
 pub mod date;
 pub mod lifecycle;
 pub mod provider;

@@ -40,8 +40,8 @@ pub(crate) enum Framing {
 
 /// Non-empty members of every field line called `name`, combined in order (RFC 9110 section 5.3
 /// paragraph 1). Empty list elements are ignored (section 5.6.1.2 paragraph 1).
-fn members<'a>(req: &'a Request, name: &'a str) -> impl Iterator<Item = &'a str> {
-    req.headers
+fn members<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers
         .iter()
         .filter(move |(n, _)| n == name)
         .flat_map(|(_, v)| v.split(','))
@@ -52,20 +52,23 @@ fn members<'a>(req: &'a Request, name: &'a str) -> impl Iterator<Item = &'a str>
 /// The length decision for a request (RFC 9112 section 6.3). `Err` is the status to answer with
 /// before closing.
 pub(crate) fn framing(req: &Request) -> Result<Framing, u16> {
-    let lengths: Vec<&str> = req
-        .headers
+    framing_of(req.version, &req.headers)
+}
+
+/// [`framing`] from the two things it depends on.
+pub(crate) fn framing_of(version: Version, headers: &[(String, String)]) -> Result<Framing, u16> {
+    let lengths: Vec<&str> = headers
         .iter()
         .filter(|(n, _)| n == "content-length")
         .map(|(_, v)| v.as_str())
         .collect();
-    if req.header_count("transfer-encoding") > 0 {
+    if headers.iter().any(|(n, _)| n == "transfer-encoding") {
         // Both fields: section 6.1 paragraph 15 and section 6.3 item 3. HTTP/1.0: section 6.1
         // paragraph 16, the framing is faulty.
-        if !lengths.is_empty() || req.version == Version::Http10 {
+        if !lengths.is_empty() || version == Version::Http10 {
             return Err(400);
         }
-        let codings: Vec<&str> = req
-            .headers
+        let codings: Vec<&str> = headers
             .iter()
             .filter(|(n, _)| n == "transfer-encoding")
             .flat_map(|(_, v)| list_members(v))
@@ -191,11 +194,16 @@ pub(crate) enum Expectation {
 /// Reads `Expect` (RFC 9110 section 10.1.1). HTTP/1.0 requests are not looked at: paragraph 13
 /// says to ignore `100-continue` there, and paragraph 5 leaves 417 optional.
 pub(crate) fn expectation(req: &Request) -> Expectation {
-    if req.version == Version::Http10 {
+    expectation_of(req.version, &req.headers)
+}
+
+/// [`expectation`] from the two things it depends on.
+pub(crate) fn expectation_of(version: Version, headers: &[(String, String)]) -> Expectation {
+    if version == Version::Http10 {
         return Expectation::Nothing;
     }
     let mut found = Expectation::Nothing;
-    for member in members(req, "expect") {
+    for member in members(headers, "expect") {
         // The value is case-insensitive (paragraph 3).
         if !member.eq_ignore_ascii_case("100-continue") {
             return Expectation::Unknown;
