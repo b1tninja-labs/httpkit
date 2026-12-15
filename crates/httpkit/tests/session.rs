@@ -175,7 +175,10 @@ fn oversize_heads_get_414_and_431_and_unterminated_input_is_bounded() {
 fn method_and_version_errors_have_allow_and_close() {
     let (out, closed) = drive_whole(b"POST /boot/a.efi HTTP/1.1\r\nHost: h\r\n\r\n");
     let r = &parse_responses(&out, &[])[0];
-    assert_eq!((r.status, r.header("Allow")), (405, Some("GET, HEAD")));
+    assert_eq!(
+        (r.status, r.header("Allow")),
+        (405, Some("GET, HEAD, OPTIONS"))
+    );
     assert!(closed);
     let (out, _) = drive_whole(b"GET / HTTP/2.0\r\nHost: h\r\n\r\n");
     assert_eq!(parse_responses(&out, &[])[0].status, 505);

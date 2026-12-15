@@ -302,9 +302,9 @@ fn framing_ambiguity_is_refused_and_nothing_behind_it_is_answered() {
             405,
         ),
         (
-            "OPTIONS asterisk-form",
-            "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n",
-            405,
+            "OPTIONS authority-form",
+            "OPTIONS h:80 HTTP/1.1\r\nHost: h\r\n\r\n",
+            400,
         ),
         (
             "GET asterisk-form",

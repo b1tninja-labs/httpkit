@@ -792,3 +792,32 @@ fn conn_order_back_pressure_holds_around_a_body() {
     pull(&mut s, 4096, &mut out);
     assert_eq!(parse_responses(&out, &[])[0].status, 200);
 }
+
+/// A directory target is refused from the head alone, so its content is never read and the
+/// connection must close (RFC 9112 section 9.3, paragraph 7).
+#[test]
+fn a_directory_refused_before_100_continue_closes_and_never_parses_the_content() {
+    let hidden = "GET /hidden HTTP/1.1\r\nHost: h\r\n\r\n";
+    let input = format!(
+        "GET /boot/ HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n{hidden}",
+        hidden.len()
+    );
+    let mut session =
+        httpkit::Session::new(httpkit::MemoryFiles::new(), httpkit::Config::default());
+    session.set_body_policy(httpkit::BodyPolicy::Drain(httpkit::ChunkedLimits::default()));
+    let mut out = Vec::new();
+    let mut buf = [0; 64];
+    let mut rest = input.as_bytes();
+    while !rest.is_empty() {
+        rest = &rest[session.feed(rest)..];
+        while session.has_output() {
+            let n = session.poll_transmit(&mut buf).unwrap();
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 404 Not Found\r\n"), "{out}");
+    assert!(out.contains("\r\nConnection: close\r\n"), "{out}");
+    assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{out}");
+    assert!(session.should_close());
+}

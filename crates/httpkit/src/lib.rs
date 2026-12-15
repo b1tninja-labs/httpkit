@@ -4,7 +4,8 @@
 //! connection received and yields the bytes to send; files come from a [`FileProvider`]. It parses
 //! request heads strictly (request smuggling and header-size limits are first-class), answers
 //! `GET` and `HEAD` with `Content-Length`, a single byte range and persistent connections (request
-//! content is refused, or read and discarded under [`BodyPolicy::Drain`]), and maps
+//! content is refused, or read and discarded under [`BodyPolicy::Drain`]), answers `OPTIONS`,
+//! chunks content of [unknown length](FileInfo::unknown_length), and maps
 //! request targets through a path sandbox. See `PLAN.md` for scope, `README.md` for the behaviours
 //! and limits, and `ROADMAP.md` for the obligation matrix.
 

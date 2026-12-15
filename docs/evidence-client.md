@@ -144,7 +144,7 @@ kept after an I/O failure, idle data accepted, and unsent content not ending reu
 
 * No interoperation with a third-party server or TLS library: loopback peers are this crate's `Session` and scripted
   octets, and the DNS over HTTPS exchange uses canned octets from RFC 8484.
-* The loopback suite has been run on Windows only.
+* The loopback suite has been run on Windows and, in CI and under WSL2, on Linux (`evidence-options.md`); not on macOS.
 * The seeded damage test is not coverage-guided fuzzing.
 
 ## After the first consumer's trial (2026-12-13)
