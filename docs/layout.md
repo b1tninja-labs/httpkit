@@ -7,6 +7,8 @@ directory under `crates/`.
 - Library code lives under `src/`; keep `lib.rs` to module declarations and re-exports.
 - Integration tests live in `tests/` and use only the public API. Unit tests sit beside the code in
   `#[cfg(test)]` modules.
+- `crates/httpkit/fuzz` holds the `cargo fuzz` targets. It is a workspace of its own, so that nightly and `libfuzzer-sys`
+  stay out of the library's workspace, lock file and published crate; CI does not build it.
 - Lints are configured in the manifest (`[lints]`), not with `#![...]` attributes scattered in files. The one exception
   is at the top of `crates/httpkit/src/lib.rs`: the lints against panicking constructs are denied there for the library
   outside tests, which the manifest table, covering every target, cannot say.

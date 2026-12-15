@@ -1,0 +1,39 @@
+# `cargo fuzz` targets (`hostile.fuzz`). A workspace of its own: they need nightly and libfuzzer-sys,
+# which the library's workspace, its lock file and the published crate must not depend on.
+#
+#     cd crates/httpkit && cargo +nightly fuzz run conn
+[package]
+name = "httpkit-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+httpkit = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "conn"
+path = "fuzz_targets/conn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parsers"
+path = "fuzz_targets/parsers.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

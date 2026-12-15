@@ -174,3 +174,31 @@ length and chunked with extensions and trailers, `Expect`, `OPTIONS *`, a leadin
 | T4 | `conn` does not look for the end of the stream in content | the `conn` test |
 | T5 | `parse_head` takes a head ending in one CRLF | the `parse_head` and `conn` tests |
 | T6 | range end clamped to `len` | the value parser test |
+
+## `hostile.fuzz`, 2026-12-14
+
+Closed; both reasons of the earlier verdict are gone. The corpus runs through `conn`
+(`tests/hostile_conn_fuzz.rs`), and there is a `cargo fuzz` target set, `crates/httpkit/fuzz`.
+
+The tests mutate and splice the `smug.*` and `hdr.*` fixtures of the other suites and requests with content, from a
+fixed seed. Two run each input through `conn` under default and small limits, whole and cut at random, and compare; the
+third calls the engine in random order (answering early or twice, streaming, moving time, either transport).
+"Bounded memory" is measured as what `feed` takes while the program does nothing, the size of each content piece and
+in total, and the number of header fields; no test counts heap octets. "Output from the fixed set" is checked on every
+response of the first two, where the program answers with a status and nothing else; the third checks only that what is
+sent begins as a response and stays small. The tests take a few seconds; with `HTTPKIT_FUZZ_ITERATIONS=2000000` in a
+release build they passed.
+
+The targets (`conn`, `session`, `parsers`) need nightly. `cargo-fuzz` was not installed, so they were built with
+`cargo +nightly build --release` and the sanitizer flags cargo-fuzz passes, on Windows MSVC, and each run for 40
+seconds (0.5 to 2 million inputs, no finding). A panic planted in `conn`'s content reading was found by the `conn`
+target at once. `libfuzzer-sys` and what it pulls in are in the fuzz directory's own lock file only; `cargo package`
+leaves the directory out.
+
+| Id | What was broken | Failing tests |
+|---|---|---|
+| F1 | `conn` panics on a three-octet piece of content | all three |
+| F2 | `feed` takes everything | the two corpus tests |
+| F3 | another `Content-Type` on refusals | the two corpus tests |
+| F4 | a chunked fault reported before the data in front of it | the two corpus tests |
+| F5 | `finish` panics with no exchange | the random-calls test |
