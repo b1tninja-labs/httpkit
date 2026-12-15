@@ -668,8 +668,9 @@ pub(crate) enum Delimited {
 }
 
 /// Looks for one head at the front of `buf`, dropping one leading empty line (noted in
-/// `skipped_blank`, which the caller clears once it has taken a head). The checks and their order
-/// are those of `Session`, so that the answer does not depend on how the input was cut.
+/// `skipped_blank`, which the caller clears once it has taken a head). `Session` and `conn` both
+/// call it, and the order of the checks is what makes the answer independent of how the input was
+/// cut.
 pub(crate) fn delimit_head(
     buf: &mut Vec<u8>,
     skipped_blank: &mut bool,
@@ -686,8 +687,9 @@ pub(crate) fn delimit_head(
             return Delimited::Refused(ParseError::BadRequestLine);
         }
     }
-    // The request line alone may already be over the limit, terminated or not. A CR that ends the
-    // bytes read so far is the start of the terminator, not part of the line.
+    // The request line alone may already be over the limit, terminated or not. This comes before the
+    // bare LF check, so that a later bare LF cannot turn a 414 into a 400. A CR that ends the bytes
+    // read so far is the start of the terminator, not part of the line.
     let lf = buf.iter().position(|&b| b == b'\n');
     let first = &buf[..lf.unwrap_or(buf.len())];
     let line_len = first

@@ -28,11 +28,12 @@ use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
 use crate::chunked_out::{self, encode_chunk, encode_last_chunk, framing_for_unknown_length};
 use crate::cond::{CondOutcome, EntityTag, Validators, evaluate_preconditions};
 use crate::date::format_http_date;
-use crate::lifecycle::{CloseReason, CloseStage, Deadline, DeadlineKind, Timeouts, rate_deadline};
+use crate::lifecycle::{CloseReason, CloseStage, Deadline, DeadlineKind, Timeouts, deadline};
 use crate::provider::FileProvider;
 use crate::range::{RangeOutcome, evaluate_range};
 use crate::request::{
-    Limits, Method, ParseError, Request, Version, overlong_request_line, parse_head, parse_unframed,
+    Delimited, Limits, Method, ParseError, Request, Version, delimit_head, parse_head,
+    parse_unframed,
 };
 use crate::response::{Status, StatusLine, encode_status_head};
 use crate::sandbox::{SafePath, sanitize_path};
@@ -271,20 +272,13 @@ impl<P: FileProvider> Session<P> {
     #[must_use]
     pub fn next_deadline(&self) -> Option<Deadline> {
         let kind = self.waiting_for()?;
-        // `sync` clears this whenever what is waited for changes.
-        let since = self.since?;
-        let t = &self.timeouts;
-        let (limit, rate) = match kind {
-            DeadlineKind::Idle => (t.idle, None),
-            DeadlineKind::Head => (t.head, Some((self.inbuf.len() as u64, t.min_head_rate))),
-            DeadlineKind::Body => (t.body, Some((self.body_received, t.min_body_rate))),
-            DeadlineKind::WriteStall => (t.write_stall, None),
-            DeadlineKind::Drain => (t.drain, None),
+        // `sync` clears `since` whenever what is waited for changes.
+        let bytes = match kind {
+            DeadlineKind::Head => self.inbuf.len() as u64,
+            DeadlineKind::Body => self.body_received,
+            _ => 0,
         };
-        let total = limit.and_then(|d| since.checked_add(d));
-        let slow = rate.and_then(|(bytes, rate)| rate_deadline(since, t.rate_grace, bytes, rate));
-        let at = total.into_iter().chain(slow).min()?;
-        Some(Deadline { kind, at })
+        deadline(&self.timeouts, kind, self.since?, bytes)
     }
 
     /// Tells the session the time, on a clock of the caller's choosing that never goes back, and
@@ -292,13 +286,13 @@ impl<P: FileProvider> Session<P> {
     /// waiting is counted from the first call that sees the session waiting.
     pub fn on_time(&mut self, now: Duration) {
         self.since.get_or_insert(now);
-        let Some(deadline) = self.next_deadline() else {
+        let Some(due) = self.next_deadline() else {
             return;
         };
-        if now < deadline.at {
+        if now < due.at {
             return;
         }
-        match deadline.kind {
+        match due.kind {
             DeadlineKind::Idle => {
                 self.reason = Some(CloseReason::IdleTimeout);
                 self.closed = true;
@@ -408,54 +402,14 @@ impl<P: FileProvider> Session<P> {
             self.drain_content();
             return;
         }
-        if self.inbuf.starts_with(b"\r\n") {
-            // One leading empty line is ignored (RFC 9112 section 2.2, paragraph 6); a second is not.
-            if self.skipped_blank {
-                self.fail(ParseError::BadRequestLine);
+        let end = match delimit_head(&mut self.inbuf, &mut self.skipped_blank, &self.cfg.limits) {
+            Delimited::Head(end) => end,
+            Delimited::Refused(e) => {
+                self.fail(e);
                 return;
             }
-            self.skipped_blank = true;
-            self.inbuf.drain(..2);
-            if self.inbuf.starts_with(b"\r\n") {
-                self.fail(ParseError::BadRequestLine);
-                return;
-            }
-        }
-        // The request line alone may already be over the limit, terminated or not. This comes first
-        // so the answer is the same however the input was cut: a CR that ends the bytes read so far
-        // is the start of the terminator, not part of the line, and a later bare LF cannot turn a
-        // 414 into a 400.
-        let lf = self.inbuf.iter().position(|&b| b == b'\n');
-        let first = &self.inbuf[..lf.unwrap_or(self.inbuf.len())];
-        let line_len = first
-            .strip_suffix(b"\r")
-            .filter(|l| !l.contains(&b'\r'))
-            .unwrap_or(first)
-            .len();
-        let max = self.cfg.limits.max_request_line;
-        if line_len > max {
-            let err = overlong_request_line(&self.inbuf[..line_len], max);
-            self.fail(err);
-            return;
-        }
-        let term = self.inbuf.windows(4).position(|w| w == b"\r\n\r\n");
-        // A bare LF can never be part of a valid head: refuse now instead of waiting for a
-        // terminator that will not come. Only the head being read is examined: bytes of
-        // later pipelined requests must not change how this one is answered.
-        let scope = term.map_or(self.inbuf.len(), |p| p + 4);
-        for (i, &b) in self.inbuf[..scope].iter().enumerate() {
-            if b == b'\n' && (i == 0 || self.inbuf[i - 1] != b'\r') {
-                self.fail(ParseError::BareCrOrLf);
-                return;
-            }
-        }
-        let Some(pos) = term else {
-            if self.inbuf.len() > self.cfg.limits.max_head {
-                self.fail(ParseError::HeadTooLarge);
-            }
-            return;
+            Delimited::NeedMore => return,
         };
-        let end = pos + 4;
         let parse = match self.body_policy {
             BodyPolicy::Refuse => parse_head,
             BodyPolicy::Drain(_) => parse_unframed,
