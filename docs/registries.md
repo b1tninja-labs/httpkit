@@ -29,7 +29,8 @@ Compared with `crates/httpkit/src/request.rs` (`Method` and `KNOWN_UNSERVED`):
 
 That difference is not a conformance fault. RFC 9110 9.1 paragraph 10 says a method that is unrecognized **or not
 implemented** SHOULD be `501`. Which registered names belong to the "known" set of `msg.method` (and so get `405`) is a
-design choice; the registry does not make it. This reading leaves the set as it is.
+design choice; the registry does not make it. **Frozen** (row `src.iana`): served `GET`, `HEAD`; known and unserved
+`CONNECT`, `DELETE`, `OPTIONS`, `PATCH`, `POST`, `PUT`, `TRACE`; every other token unknown.
 
 `PRI` is the first word of the HTTP/2 connection preface (RFC 9113 3.4 paragraph 4). The method is judged before the
 version, so the preface is answered `501` and the connection closed, not `505`.
@@ -59,7 +60,8 @@ Names the server code reads or writes, all `permanent`: `Accept-Ranges`, `Allow`
 `Content-Range`, `Content-Type`, `Date`, `ETag`, `Expect`, `Host`, `If-Match`, `If-Modified-Since`, `If-None-Match`,
 `If-Range`, `If-Unmodified-Since`, `Last-Modified`, `Range`, `Transfer-Encoding`. `Close` is registered as reserved.
 
-What the code does today when a field is repeated:
+**Frozen** (row `src.iana`): the singleton fields the crate reads are the first six rows of this table, and what it does
+when one is repeated:
 
 | Field | Code | Basis |
 |---|---|---|
@@ -68,9 +70,10 @@ What the code does today when a field is repeated:
 | `Range` | two lines: `Range` is ignored | RFC 9110 14.2 paragraph 6 (MAY ignore or reject an invalid specifier) |
 | `If-Modified-Since`, `If-Unmodified-Since` | ignored | RFC 9110 13.1.3 paragraph 6, 13.1.4 paragraph 6 |
 | `If-Range` | `Range` is ignored | a repeated singleton |
+| `Content-Type` | equal values are accepted, different values are `400` | RFC 9110 8.3 paragraph 7 |
 | `If-Match`, `If-None-Match`, `Expect`, `Connection`, `Transfer-Encoding` | all lines read as one list | RFC 9110 5.3 |
 
-A request `Content-Type` is not read, so its repetition is not judged.
+The last row is the list-based fields the crate reads. `Request::combined_header` joins the lines of one for a caller.
 
 ## TLS ContentType
 

@@ -54,7 +54,8 @@ Anything else (smuggling research, other servers' test suites) is not a primarys
 
 Read 2026-12-13 through the `w3c_*` tools from the copies fetched 2026-12-14 (the server's date): Fetch 2.2.1, 2.2.2,
 2.2.5, 3.3.2, 4.6 (`w3c:fetch`) and URL 1.3, 4.1, 4.2, 4.4 (`w3c:url`). Both are WHATWG Living Standards and change without
-a new version. **Cross-check only: nothing here obliges the server.** The last column is what the server does at commit `c28274b`.
+a new version. **Cross-check only: nothing here obliges the server.** The last column is what the server does; the rows
+of it that concern targets, ranges, validators and method case are pinned by the `src_client_view_*` tests.
 
 | Browser behaviour | Where | httpkit today |
 |---|---|---|
@@ -62,7 +63,7 @@ a new version. **Cross-check only: nothing here obliges the server.** The last c
 | In `http` and `https` URLs `\` is treated as `/` in the path, so no literal backslash arrives in a path | URL 4.4, path state | the sandbox refuses a literal backslash |
 | `.` and `..` segments, including `%2e` spellings in either case, are resolved before sending | URL 4.1, 4.4 | refusing them costs a conforming browser nothing |
 | `%2F`, `%5C` and other existing escapes are sent as written; a `%` not followed by two hex digits is also left as it is | URL 4.4, 1.3 | encoded separators `400` (sandbox); a bad escape `400` |
-| Empty segments and a trailing `/` are kept | URL 4.4 | `400` and close. **This conflicts with row `res.dirs`**, which wants `404` or an index for a trailing `/` |
+| Empty segments and a trailing `/` are kept | URL 4.4 | an empty segment is `400` and close; one trailing `/` is `404` (row `res.dirs`) |
 | Non-ASCII is sent percent-encoded as UTF-8; space as `%20` | URL 1.3, 4.4 | non-ASCII names are `400` (sandbox profile); `%20` is served |
 | `[`, `]` and a vertical bar are sent **unencoded** in a path | URL 1.3 (path percent-encode set) | `400`: they are not RFC 3986 `pchar` |
 | `[`, `]`, `{`, `}`, `^`, backtick, backslash and the vertical bar are sent unencoded in a query | URL 1.3 (query sets), 4.4 | `400`, so `?a[]=1` is refused. RFC 9112 3.2 paragraph 4 permits the refusal; whether to tolerate it is an open choice |
@@ -72,6 +73,13 @@ a new version. **Cross-check only: nothing here obliges the server.** The last c
 | `If-None-Match` and `If-Modified-Since` are added from a cached `ETag` or `Last-Modified` | Fetch 4.6 | sent only when the provider supplies them (`httpkit-cli` does); then `304` |
 | Only `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT` are uppercased for a script; other methods go as written | Fetch 2.2.1 | `patch` in lowercase is `501` |
 | A cross-origin request that is not CORS-safelisted is preceded by an `OPTIONS` preflight | Fetch 2.2.2, 3.3.2 | `OPTIONS` is `405`, so such a request fails in the browser (decision D8) |
+
+What the `target.*` and `res.range.*` rows **must tolerate**: `%20` and other escapes as sent, a query of `pchar`
+characters, one trailing `/` (answered `404`), `bytes=first-`, `bytes=first-last`, suffix ranges, and the
+`Accept-Encoding: identity` sent with them. **Refused although a browser sends them unencoded**: `[`, `]` and `|` in a
+path, and those, `{`, `}`, `^`, the backtick and the backslash in a query; also non-ASCII names, which the sandbox
+profile refuses. RFC 3986 excludes the characters and RFC 9112 3.2 paragraph 4 permits the refusal. Tolerating any of
+them is the owner's choice.
 
 ## The in-progress crate, on branch `http`
 

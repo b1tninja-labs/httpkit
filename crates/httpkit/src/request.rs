@@ -108,6 +108,25 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
+    /// The combined value of the field called `name` (lowercase): every line's value, in order,
+    /// joined with `", "` (RFC 9110 sections 5.2 and 5.3). `None` if there is no such line.
+    ///
+    /// Meaningful for list-based fields only; [`Request::header`] is enough for a singleton field.
+    #[must_use]
+    pub fn combined_header(&self, name: &str) -> Option<String> {
+        let mut values = self
+            .headers
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str());
+        let mut combined = values.next()?.to_owned();
+        for value in values {
+            combined.push_str(", ");
+            combined.push_str(value);
+        }
+        Some(combined)
+    }
+
     /// How many field lines are called `name` (lowercase).
     #[must_use]
     pub fn header_count(&self, name: &str) -> usize {
@@ -143,7 +162,8 @@ pub enum ParseError {
     BadByte,
     /// A field line beginning with SP or HTAB (obs-fold, or whitespace after the request line).
     ObsFold,
-    /// A field line without a colon, with an empty or non-token name, or whitespace before the colon.
+    /// A field line without a colon, with an empty or non-token name, or whitespace before the colon;
+    /// or `Content-Type` lines with differing values.
     BadFieldLine,
     /// Missing, repeated or malformed `Host` (RFC 9112 section 3.2, paragraph 6).
     BadHost,
@@ -571,6 +591,16 @@ pub(crate) fn parse_unframed(head: &[u8], limits: &Limits) -> Result<Request, Pa
         None => None,
     };
     let authority = target.authority.or(host_auth);
+
+    // `Content-Type` is a singleton (RFC 9110 section 8.3, paragraph 7). Recipients that pick one
+    // of several lines disagree about which, so differing lines are refused. Judged here, after the
+    // whole field section has been read (section 5.3, paragraph 6).
+    let mut types = headers.iter().filter(|(n, _)| n == "content-type");
+    if let Some((_, first)) = types.next() {
+        if types.any(|(_, v)| v != first) {
+            return Err(ParseError::BadFieldLine);
+        }
+    }
 
     let persistent = is_persistent(&headers, version);
 

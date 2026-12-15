@@ -3,8 +3,8 @@
 Every row was read through the `primarysource` `rfc_*` tools (`rfc_info`, `rfc_outline`, `rfc_read`, `rfc_grep`,
 `rfc_errata`) on 2026-12-05. No number, section or status here is from memory. Specifications outside the RFC series are
 in [sources.md](sources.md). "Errata" counts are as the tool reported them; the verified ones that touch a row are listed
-in "Errata that matter". A section marked with a dagger in `ROADMAP.md` was located through `rfc_outline` (its number and
-title are verified, its text was not read) and must be read before a row that cites it is built.
+in "Errata that matter". A section added to `ROADMAP.md` without being read is marked there with a dagger, and a test
+refuses the mark in the matrix (row `src.read-daggers`).
 
 ## The HTTP set
 
@@ -74,9 +74,8 @@ are this reading's, not the owner's.
 - httpkit does not implement `QUERY`, so `501` stays the answer (RFC 9110 9.1 paragraph 10). Moving it to the known,
   unserved set would make it `405`; nothing in RFC 10008 asks for that.
 - Today the request is refused on its request line and the connection closed, under either `BodyPolicy`. Its content is
-  never framed or read, which RFC 9112 9.3 paragraph 7 allows (read the body or close). The wording "framed by 6.3" in
-  rows `src.new-rfcs` and `smug.method-forms` does not describe this. The crate's client sends any method token but
-  `CONNECT`, so it can already send `QUERY`.
+  never framed or read, which RFC 9112 9.3 paragraph 7 allows (read the body or close). The crate's client sends any
+  method token but `CONNECT`, so it can already send `QUERY`.
 - If `QUERY` is ever implemented: the content and its media type are the query; the server MUST fail a request whose
   `Content-Type` is missing or inconsistent with the content (section 2 paragraph 3); `415`, `422` and `406` are the codes
   section 2.1 suggests; the method is safe and idempotent; `Range` and preconditions work as for `GET` (sections 2.6, 2.8);
@@ -93,8 +92,8 @@ are this reading's, not the owner's.
 
 ## Dagger sections read (row `src.read-daggers`)
 
-Every section marked with a dagger in `ROADMAP.md` was read on 2026-12-13 (for RFC 9931, sections 4, 6 and 8).
-`ROADMAP.md` was not edited. These rows need their wording changed when the daggers are replaced:
+Every section marked with a dagger in `ROADMAP.md` was read on 2026-12-13 (for RFC 9931, sections 4, 6 and 8), and
+again on 2026-12-14 when the marks were replaced. The wording of these rows was changed to follow the text:
 
 | Row | What the text says |
 |---|---|
@@ -110,6 +109,8 @@ Every section marked with a dagger in `ROADMAP.md` was read on 2026-12-13 (for R
 | `res.range.parse` | A very large numeral is valid syntax that the recipient must handle without overflow (RFC 9110 14.1.2 paragraph 13); saturate it, as `res.range.single` says and the code does, rather than ignore the field |
 | `res.cond`, D6 | The evaluation is built. D6 still says ignoring preconditions, as 0.1.0 does, is harmless for a server without validators. Only `If-Modified-Since` and `If-Unmodified-Since` MUST be ignored then (13.1.3, 13.1.4): `If-None-Match: *` on an existing representation MUST get `304` for `GET` and `HEAD` (13.1.2), and an `If-Match` list that matches nothing means the method MUST NOT be performed (13.1.1) |
 | `src.client-view` | The single-range parser is in Fetch 2.2.2, not 4.3 (which calls it) |
+
+`remove_dot_segments` has one verified erratum (7590, a stray hyperlink in an example), with no effect.
 
 The other dagger rows (`msg.target.forms`, `body.stream`, `body.incomplete`, `smug.te-dup`, `resp.writer`, `resp.date`,
 `conn.http10`, `target.decode`, `target.query`, `res.get-head`, `res.range.single`, `res.range.multi`, `res.content-type`,
