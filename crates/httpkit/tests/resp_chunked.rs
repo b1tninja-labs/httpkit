@@ -16,6 +16,8 @@ struct Stream {
     /// Fail instead of reading at or past this offset.
     fail_at: Option<usize>,
     etag: Option<&'static str>,
+    /// Left in `FileInfo::len`, which the session must not look at.
+    stale_len: u64,
     reads: Rc<Cell<usize>>,
 }
 
@@ -35,7 +37,8 @@ impl FileProvider for Stream {
     }
 
     fn file_info(&self, _: &SafePath) -> io::Result<Option<FileInfo>> {
-        let info = FileInfo::unknown_length();
+        let mut info = FileInfo::unknown_length();
+        info.len = self.stale_len;
         Ok(Some(match self.etag {
             Some(e) => info.with_etag(e),
             None => info,
@@ -171,6 +174,7 @@ fn resp_chunked_head_has_the_fields_of_get_and_reads_nothing() {
 fn resp_chunked_range_is_ignored_and_preconditions_are_not() {
     let mut provider = Stream::new(b"abcdefghij", 4);
     provider.etag = Some("\"v1\"");
+    provider.stale_len = 5;
     let tagged = HEAD.replace("chunked\r\n", "chunked\r\nETag: \"v1\"\r\n");
     for fields in [
         "Range: bytes=0-1\r\n",
@@ -203,14 +207,14 @@ fn resp_chunked_a_read_failure_never_looks_like_the_end() {
         let mut out = Vec::new();
         // One octet at a time, so everything before the failure has been handed out.
         let mut buf = [0];
-        let error = loop {
-            match session.poll_transmit(&mut buf) {
-                Ok(n) => out.extend_from_slice(&buf[..n]),
-                Err(e) => break e,
+        let error = (0..1000).find_map(|_| match session.poll_transmit(&mut buf) {
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                None
             }
-            assert!(out.len() < 1000);
-        };
-        assert_eq!(error.kind(), io::ErrorKind::Other);
+            Err(e) => Some(e),
+        });
+        assert_eq!(error.map(|e| e.kind()), Some(io::ErrorKind::Other));
         let out = String::from_utf8(out).unwrap();
         assert!(out.ends_with(&format!("\r\n\r\n{sent}")), "{out}");
         if head != 0 {
