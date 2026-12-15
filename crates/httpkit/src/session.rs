@@ -476,7 +476,12 @@ impl<P: FileProvider> Session<P> {
             // A target that will be refused anyway gets its final status now, so the client need
             // not send the content (RFC 9110 section 10.1.1, paragraph 15).
             if sanitize_path(&req.path).is_err() {
-                self.respond(&req);
+                // The content will not be read, so the connection cannot be used again
+                // (RFC 9112 section 9.3, paragraph 7).
+                self.respond(&Request {
+                    persistent: false,
+                    ..req
+                });
                 return;
             }
             // Never waits for content (paragraph 16). Content is taken up again once this has
