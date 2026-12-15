@@ -202,3 +202,27 @@ leaves the directory out.
 | F3 | another `Content-Type` on refusals | the two corpus tests |
 | F4 | a chunked fault reported before the data in front of it | the two corpus tests |
 | F5 | `finish` panics with no exchange | the random-calls test |
+
+## `conn` and `Session` on framing, 2026-12-14
+
+`hostile_differential_conn_and_session_find_the_same_request_boundaries` gives the same octets to both, one at a
+time, under default and small limits, with `Session` draining content and refusing it, and requires each answer to come
+after the same number of octets, with the same status and the same decision to close. Fixtures and mutants of them,
+up to 1024 octets. No disagreement about where a request ends was found, also with 2,000,000 mutants in a release build.
+
+Where the two differ on purpose, the comparison stops or allows for it, and in each case `Session` closes or reads the
+same octets:
+
+- a method `Session` does not serve is refused from the request line (`405`, `501`), and the connection closed;
+- under the default body policy a request with content is refused at its head and the connection closed, where `conn`
+  reads the content;
+- under the default body policy `Session` does not look at `Expect`, where `conn` answers `417` to an unknown one.
+
+| Id | What was broken | Result |
+|---|---|---|
+| D2 | `Session` drains one octet less than declared | the test fails |
+| D3 | `Session` ends a chunked body one octet early | the test fails |
+| D4 | `conn` reads one octet less than declared | the test fails |
+
+A mutant in which `conn` takes an octet after the content passes this test, which feeds one octet at a time, and fails
+the two corpus tests, which compare whole input with cut input (D1).

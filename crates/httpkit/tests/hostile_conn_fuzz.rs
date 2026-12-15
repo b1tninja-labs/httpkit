@@ -1,7 +1,8 @@
 //! `hostile.fuzz`: a deterministic mutation corpus (bit flips, length edits, splices of the
 //! `smug.*` and `hdr.*` fixtures and of requests with content, random chunking) through the whole
 //! `conn` engine. Asserted: no panic, bounded input held, output only from the fixed set, and the
-//! same events and output however the input was cut.
+//! same events and output however the input was cut. The same inputs then go through `Session`,
+//! which must find the same request boundaries (request smuggling is two readers that do not).
 //! `HTTPKIT_FUZZ_ITERATIONS` scales the loops.
 #![allow(missing_docs)]
 
@@ -9,12 +10,16 @@ mod hostile_common;
 mod hostile_shared_corpus;
 mod hostile_shared_lex;
 
+use std::collections::BTreeMap;
+
 use hostile_common::{Xorshift, iterations};
 use hostile_shared_corpus::{Fixture, extracted_chunked, hdr_fixtures, request_fixtures};
 use httpkit::conn::{
     ConnConfig, Connection, Event, Failure, RequestContent, RequestHead, Response, Transport,
 };
-use httpkit::{ChunkedLimits, CloseStage, Limits, sanitize_path};
+use httpkit::{
+    BodyPolicy, ChunkedLimits, CloseStage, Config, Limits, MemoryFiles, Session, sanitize_path,
+};
 
 fn fixture(name: &str, bytes: Vec<u8>) -> Fixture {
     Fixture {
@@ -540,5 +545,133 @@ fn hostile_fuzz_random_calls_through_conn() {
         assert!(sent.len() < 64 * 1024, "{}: {shown}", sent.len());
         let start = &sent[..sent.len().min(9)];
         assert!(b"HTTP/1.1 ".starts_with(start), "{start:?}: {shown}");
+    }
+}
+
+/// The same answers as [`drive`] records, of a session with no files, fed one octet at a time.
+fn session_answers(
+    head: Limits,
+    content: Option<ChunkedLimits>,
+    input: &[u8],
+) -> (Vec<(usize, u16, bool)>, bool) {
+    let cfg = Config {
+        limits: head,
+        ..Config::default()
+    };
+    let mut s = Session::new(MemoryFiles::new(), cfg);
+    if let Some(limits) = content {
+        s.set_body_policy(BodyPolicy::Drain(limits));
+    }
+    let mut answers = Vec::new();
+    let mut buf = [0u8; 512];
+    let mut drain = |s: &mut Session<MemoryFiles>, fed: usize| {
+        let mut out = Vec::new();
+        while s.has_output() {
+            let n = s.poll_transmit(&mut buf).expect("memory provider");
+            out.extend_from_slice(&buf[..n]);
+        }
+        note_answers(&mut answers, &out, fed);
+    };
+    for (at, octet) in input.iter().enumerate() {
+        assert_eq!(s.feed(core::slice::from_ref(octet)), 1);
+        drain(&mut s, at + 1);
+    }
+    s.peer_closed();
+    drain(&mut s, input.len() + 1);
+    (answers, s.should_close())
+}
+
+/// Compares the two readers of one input, answer by answer: each must come when the same number
+/// of octets has arrived. Returns how many answers were compared and counts why it stopped early.
+fn compare(
+    conn: &Trace,
+    head: Limits,
+    content: ChunkedLimits,
+    drains: bool,
+    input: &[u8],
+    stops: &mut BTreeMap<&'static str, u64>,
+) -> Result<usize, String> {
+    let (session, session_closed) = session_answers(head, drains.then_some(content), input);
+    // The requests in order, to know what each answer was to.
+    let mut delivered = conn.requests.iter();
+    let mut compared = 0;
+    let finals = |a: &[(usize, u16, bool)]| -> Vec<(usize, u16, bool)> {
+        a.iter().copied().filter(|a| drains || a.1 != 100).collect()
+    };
+    let (ours, theirs) = (finals(&conn.answers), finals(&session));
+    for i in 0..ours.len().max(theirs.len()) {
+        let (Some(&a), Some(&b)) = (ours.get(i), theirs.get(i)) else {
+            // A `Session` that refuses content answers at the head, `conn` when the content has
+            // come, which may be never.
+            return Err(format!("answer {i}: conn {ours:?}, session {theirs:?}"));
+        };
+        // Which request `conn` was answering. It makes `100` on the way to one, and `417` without
+        // giving the program the request.
+        let request = if matches!(a.1, 100 | 417) {
+            None
+        } else {
+            delivered.next()
+        };
+        // `Session` refuses a method it does not serve from the request line; `conn` may refuse
+        // the same head for another reason and, for an expectation, keep the connection.
+        if matches!(b.1, 405 | 501) && b.2 && a.0 == b.0 {
+            *stops.entry("method").or_default() += 1;
+            return Ok(compared);
+        }
+        // By default a session reads no content: it refuses at the head and closes.
+        let carries = request.is_some_and(|r| r.0.content != RequestContent::Empty);
+        if !drains && matches!(b.1, 400 | 501) && b.2 && (carries || a.1 == 417 || a.1 == 413) {
+            *stops.entry("content refused").or_default() += 1;
+            return Ok(compared);
+        }
+        // Nor does it look at `Expect`.
+        let same_status = a.1 == b.1 || (!drains && a.1 == 417);
+        if a.0 != b.0 || !same_status || a.2 != b.2 {
+            return Err(format!("answer {i}: conn {ours:?}, session {theirs:?}"));
+        }
+        compared += 1;
+    }
+    if conn.closed != session_closed {
+        return Err(format!(
+            "closed: conn {}, session {session_closed}",
+            conn.closed
+        ));
+    }
+    Ok(compared)
+}
+
+/// Request smuggling is two readers of one stream that disagree about where a request ends.
+/// `conn` and `Session` share the parser and the framing rules, and each drives them itself.
+#[test]
+fn hostile_differential_conn_and_session_find_the_same_request_boundaries() {
+    for (head, content) in [(Limits::default(), ChunkedLimits::default()), small()] {
+        let seeds = corpus(&head);
+        let mut rng = Xorshift(0x510E_527F_ADE6_82D1);
+        let mutants: Vec<Vec<u8>> = (0..iterations(1_500))
+            .map(|_| mutate(&mut rng, &seeds))
+            .collect();
+        let (mut answers, mut several) = (0, 0u64);
+        let mut stops = BTreeMap::new();
+        // Octet by octet costs the square of the length. The long inputs are the fixtures of the
+        // default limits, whose shapes the pass under small limits compares.
+        let inputs = seeds.iter().map(|f| &f.bytes).chain(&mutants);
+        for input in inputs.filter(|i| i.len() <= 1024) {
+            let conn = drive(config(head, content, 64 * 1024), input, &mut || 1, 4096);
+            for drains in [true, false] {
+                let n = compare(&conn, head, content, drains, input, &mut stops).unwrap_or_else(
+                    |why| {
+                        panic!(
+                            "drains={drains} {why}: {:?}",
+                            String::from_utf8_lossy(input)
+                        )
+                    },
+                );
+                answers += n as u64;
+                several += u64::from(n > 1);
+            }
+        }
+        // The comparison has to have seen something: requests after requests.
+        assert!(answers > 1_000, "{answers} {stops:?}");
+        assert!(several > 100, "{several} {stops:?}");
     }
 }
