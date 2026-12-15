@@ -130,3 +130,25 @@ pub(crate) fn rate_deadline(
         .checked_add(grace)?
         .checked_add(Duration::from_secs(bytes) / rate)
 }
+
+/// The limit in time on waiting for `kind` since `since`, with `bytes` of a head or of content
+/// received so far.
+pub(crate) fn deadline(
+    timeouts: &Timeouts,
+    kind: DeadlineKind,
+    since: Duration,
+    bytes: u64,
+) -> Option<Deadline> {
+    let t = timeouts;
+    let (limit, rate) = match kind {
+        DeadlineKind::Idle => (t.idle, 0),
+        DeadlineKind::Head => (t.head, t.min_head_rate),
+        DeadlineKind::Body => (t.body, t.min_body_rate),
+        DeadlineKind::WriteStall => (t.write_stall, 0),
+        DeadlineKind::Drain => (t.drain, 0),
+    };
+    let total = limit.and_then(|d| since.checked_add(d));
+    let slow = rate_deadline(since, t.rate_grace, bytes, rate);
+    let at = total.into_iter().chain(slow).min()?;
+    Some(Deadline { kind, at })
+}

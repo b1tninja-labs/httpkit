@@ -296,11 +296,14 @@ struct Target {
     authority: Option<Authority>,
 }
 
-fn parse_target(t: &str) -> Result<Target, ParseError> {
+/// `scheme` is the one an absolute-form target may name, with its `://`.
+fn parse_target(t: &str, scheme: &str) -> Result<Target, ParseError> {
     let (rest, authority) = if t.starts_with('/') {
         (t, None)
-    } else if t.len() > 7 && t.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
-        let after = &t[7..];
+    } else if t.len() > scheme.len()
+        && t.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+    {
+        let after = &t[scheme.len()..];
         let end = after.find(['/', '?']).unwrap_or(after.len());
         let auth = parse_authority(&after[..end]).map_err(|_| ParseError::BadTarget)?;
         let tail = &after[end..];
@@ -362,11 +365,24 @@ pub(crate) fn parse_content_length(values: &[&str]) -> Result<Option<u64>, Parse
     Ok(canon.parse::<u64>().ok())
 }
 
-/// Request line: method SP request-target SP HTTP-version (RFC 9112 section 3).
-fn parse_request_line(
+/// The methods [`Request`] can carry.
+fn served_method(method: &str) -> Result<Method, ParseError> {
+    match method {
+        "GET" => Ok(Method::Get),
+        "HEAD" => Ok(Method::Head),
+        m if KNOWN_UNSERVED.contains(&m) => Err(ParseError::MethodNotAllowed),
+        _ => Err(ParseError::MethodNotImplemented),
+    }
+}
+
+/// Request line: method SP request-target SP HTTP-version (RFC 9112 section 3). `classify` is
+/// given the method token and says what to make of it.
+fn parse_request_line<M>(
     request_line: &str,
     limits: &Limits,
-) -> Result<(Method, Version, Target), ParseError> {
+    scheme: &str,
+    classify: impl FnOnce(&str) -> Result<M, ParseError>,
+) -> Result<(M, Version, Target), ParseError> {
     let parts: Vec<&str> = request_line.split(' ').collect();
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
         return Err(ParseError::BadRequestLine);
@@ -375,12 +391,7 @@ fn parse_request_line(
     if !is_token(method_s) {
         return Err(ParseError::BadMethod);
     }
-    let method = match method_s {
-        "GET" => Method::Get,
-        "HEAD" => Method::Head,
-        m if KNOWN_UNSERVED.contains(&m) => return Err(ParseError::MethodNotAllowed),
-        _ => return Err(ParseError::MethodNotImplemented),
-    };
+    let method = classify(method_s)?;
     let version = match version_s {
         "HTTP/1.1" => Version::Http11,
         "HTTP/1.0" => Version::Http10,
@@ -406,7 +417,7 @@ fn parse_request_line(
     if target_s.len() > limits.max_request_line {
         return Err(ParseError::RequestLineTooLong);
     }
-    let target = parse_target(target_s)?;
+    let target = parse_target(target_s, scheme)?;
     Ok((method, version, target))
 }
 
@@ -492,6 +503,37 @@ pub fn parse_head(head: &[u8], limits: &Limits) -> Result<Request, ParseError> {
 
 /// [`parse_head`] without the refusal of request content: the caller decides the framing.
 pub(crate) fn parse_unframed(head: &[u8], limits: &Limits) -> Result<Request, ParseError> {
+    let parts = parse_parts(head, limits, "http://", served_method)?;
+    Ok(Request {
+        method: parts.method,
+        version: parts.version,
+        path: parts.path,
+        query: parts.query,
+        authority: parts.authority,
+        headers: parts.headers,
+        persistent: parts.persistent,
+    })
+}
+
+/// A head with its method as `classify` returned it; otherwise the fields of [`Request`].
+pub(crate) struct Parts<M> {
+    pub(crate) method: M,
+    pub(crate) version: Version,
+    pub(crate) path: String,
+    pub(crate) query: Option<String>,
+    pub(crate) authority: Option<Authority>,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) persistent: bool,
+}
+
+/// The one head parser. `scheme` is what an absolute-form target may name (`http://` or
+/// `https://`), `classify` which methods are taken.
+pub(crate) fn parse_parts<M>(
+    head: &[u8],
+    limits: &Limits,
+    scheme: &str,
+    classify: impl FnOnce(&str) -> Result<M, ParseError>,
+) -> Result<Parts<M>, ParseError> {
     // A request line over its limit is 414 whatever the size of the rest: a session that sees the
     // line before the head is complete answers 414, and the answer must not depend on whether the
     // terminator arrived in the same read.
@@ -532,7 +574,7 @@ pub(crate) fn parse_unframed(head: &[u8], limits: &Limits) -> Result<Request, Pa
         return Err(ParseError::BareCrOrLf);
     }
 
-    let (method, version, target) = parse_request_line(request_line, limits)?;
+    let (method, version, target) = parse_request_line(request_line, limits, scheme, classify)?;
 
     // Field lines (RFC 9112 section 5).
     if field_lines.len() > limits.max_headers {
@@ -574,7 +616,7 @@ pub(crate) fn parse_unframed(head: &[u8], limits: &Limits) -> Result<Request, Pa
 
     let persistent = is_persistent(&headers, version);
 
-    Ok(Request {
+    Ok(Parts {
         method,
         version,
         path: target.path,
@@ -583,4 +625,66 @@ pub(crate) fn parse_unframed(head: &[u8], limits: &Limits) -> Result<Request, Pa
         headers,
         persistent,
     })
+}
+
+/// Where the next head ends in the input of a connection.
+pub(crate) enum Delimited {
+    /// Not there yet.
+    NeedMore,
+    /// The first this many octets are the head.
+    Head(usize),
+    /// Refused without waiting for more.
+    Refused(ParseError),
+}
+
+/// Looks for one head at the front of `buf`, dropping one leading empty line (noted in
+/// `skipped_blank`, which the caller clears once it has taken a head). The checks and their order
+/// are those of `Session`, so that the answer does not depend on how the input was cut.
+pub(crate) fn delimit_head(
+    buf: &mut Vec<u8>,
+    skipped_blank: &mut bool,
+    limits: &Limits,
+) -> Delimited {
+    if buf.starts_with(b"\r\n") {
+        // One leading empty line is ignored (RFC 9112 section 2.2, paragraph 6); a second is not.
+        if *skipped_blank {
+            return Delimited::Refused(ParseError::BadRequestLine);
+        }
+        *skipped_blank = true;
+        buf.drain(..2);
+        if buf.starts_with(b"\r\n") {
+            return Delimited::Refused(ParseError::BadRequestLine);
+        }
+    }
+    // The request line alone may already be over the limit, terminated or not. A CR that ends the
+    // bytes read so far is the start of the terminator, not part of the line.
+    let lf = buf.iter().position(|&b| b == b'\n');
+    let first = &buf[..lf.unwrap_or(buf.len())];
+    let line_len = first
+        .strip_suffix(b"\r")
+        .filter(|l| !l.contains(&b'\r'))
+        .unwrap_or(first)
+        .len();
+    if line_len > limits.max_request_line {
+        return Delimited::Refused(overlong_request_line(
+            &buf[..line_len],
+            limits.max_request_line,
+        ));
+    }
+    let term = buf.windows(4).position(|w| w == b"\r\n\r\n");
+    // A bare LF can never be part of a valid head: refuse now. Only the head being read is
+    // examined, not later pipelined requests.
+    let scope = term.map_or(buf.len(), |p| p + 4);
+    let bare_lf = buf[..scope]
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\n' && (i == 0 || buf[i - 1] != b'\r'));
+    if bare_lf {
+        return Delimited::Refused(ParseError::BareCrOrLf);
+    }
+    match term {
+        Some(pos) => Delimited::Head(pos + 4),
+        None if buf.len() > limits.max_head => Delimited::Refused(ParseError::HeadTooLarge),
+        None => Delimited::NeedMore,
+    }
 }
