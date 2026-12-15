@@ -45,8 +45,11 @@ policy was left alone.
   touch; `Session` should call them. `conn_api_refusals_are_byte_for_byte_those_of_a_session` holds the two together.
 - **Scheme.** An absolute-form target must name `https` on `Transport::Secure` and `http` on `Transport::Plain`
   (`smug.host-absolute`, RFC 9112 section 3.3). The TLS first-octet refusal applies to `Plain` only.
-- **`CONNECT`** is `501`: a 2xx to it would be read as a tunnel (RFC 9112 section 6.3 item 2). `OPTIONS *` is still
-  `400`; the asterisk form belongs to `res.options`.
+- **`CONNECT`** is `501`: a 2xx to it would be read as a tunnel (RFC 9112 section 6.3 item 2). `OPTIONS *` is delivered
+  with the path `*`, and `*` with any other method is `400` (RFC 9112 section 3.2.4, read 2026-12-14; it was `400` for
+  every method until then). Tests `conn_api_options_asterisk_is_delivered_to_the_program` (failed against the parser
+  without the change) and `conn_api_asterisk_form_is_400_for_every_other_method_and_spelling` (failed with the method
+  check removed).
 - **An answer before `End`** of a request with content discards the rest and closes (RFC 9112 section 9.3 paragraph
   7). There is no full duplex.
 - **Time.** The body limits run while the program is slow to take content. Content that has all arrived has no

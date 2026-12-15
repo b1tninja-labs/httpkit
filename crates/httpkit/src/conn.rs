@@ -31,9 +31,11 @@
 //! (RFC 9112 section 9.3 paragraph 7 requires reading it all or closing). Read to `End` first to
 //! keep the connection. There is no reading and writing of content at once.
 //!
-//! `CONNECT` is refused with `501`; the asterisk and authority forms of the target are refused
-//! with `400`, so `OPTIONS *` is not delivered. The path is delivered raw: see
-//! [`crate::sanitize_path`].
+//! `CONNECT` is refused with `501` and the authority form of the target with `400`. The asterisk
+//! form is taken for `OPTIONS` alone (RFC 9112 section 3.2.4) and delivered with the path `*`,
+//! which asks about the server as a whole (RFC 9110 section 9.3.7) and names no resource; with any
+//! other method it is `400`. The path is delivered raw: see [`crate::sanitize_path`], which
+//! refuses `*`.
 //!
 //! # TLS
 //!
@@ -177,7 +179,7 @@ pub struct RequestHead {
     pub method: String,
     /// The version.
     pub version: Version,
-    /// The raw path, still percent-encoded, starting with `/`.
+    /// The raw path, still percent-encoded, starting with `/`; or `*`, for `OPTIONS *` only.
     pub path: String,
     /// The raw query.
     pub query: Option<String>,

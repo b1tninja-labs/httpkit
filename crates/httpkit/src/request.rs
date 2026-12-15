@@ -437,7 +437,17 @@ fn parse_request_line<M>(
     if target_s.len() > limits.max_request_line {
         return Err(ParseError::RequestLineTooLong);
     }
-    let target = parse_target(target_s, scheme)?;
+    // asterisk-form is only for a server-wide OPTIONS (RFC 9112 section 3.2.4). Only `conn` can get
+    // here with that method: `parse_head` has refused it in `classify`, and `Session` rewrites it.
+    let target = if target_s == "*" && method_s == "OPTIONS" {
+        Target {
+            path: target_s.to_owned(),
+            query: None,
+            authority: None,
+        }
+    } else {
+        parse_target(target_s, scheme)?
+    };
     Ok((method, version, target))
 }
 

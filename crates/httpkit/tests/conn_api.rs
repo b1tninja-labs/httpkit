@@ -14,8 +14,8 @@ use httpkit::conn::{
     Transport,
 };
 use httpkit::{
-    BodyPolicy, ChunkedError, ChunkedLimits, CloseReason, CloseStage, Config, DeadlineKind,
-    MemoryFiles, ParseError, Session, Timeouts,
+    BodyPolicy, ChunkedError, ChunkedLimits, CloseReason, CloseStage, Config, DeadlineKind, Limits,
+    MemoryFiles, ParseError, Session, Timeouts, parse_head, sanitize_path,
 };
 
 fn plain() -> Connection {
@@ -249,11 +249,6 @@ fn conn_api_refuses_connect_and_what_the_head_parser_refuses() {
             ParseError::MethodNotImplemented,
         ),
         (
-            "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n",
-            400,
-            ParseError::BadTarget,
-        ),
-        (
             "P(ST / HTTP/1.1\r\nHost: h\r\n\r\n",
             400,
             ParseError::BadMethod,
@@ -281,6 +276,66 @@ fn conn_api_refuses_connect_and_what_the_head_parser_refuses() {
         assert!(c.should_close());
         assert_eq!(next(&mut c), None);
     }
+}
+
+#[test]
+fn conn_api_options_asterisk_is_delivered_to_the_program() {
+    for (wire, host) in [
+        ("OPTIONS * HTTP/1.1\r\nHost: h:81\r\n\r\n", Some(Some(81))),
+        ("OPTIONS * HTTP/1.0\r\n\r\n", None),
+    ] {
+        let mut c = plain();
+        feed(&mut c, wire.as_bytes());
+        let h = head(&mut c);
+        assert_eq!(
+            (h.method.as_str(), h.path.as_str(), h.query.as_deref()),
+            ("OPTIONS", "*", None)
+        );
+        assert_eq!(h.authority.map(|a| a.port), host, "{wire}");
+        assert!(sanitize_path(&h.path).is_err());
+        assert_eq!(next(&mut c), Some(Ev::End(Vec::new())));
+        c.respond(Response::new(204).header("Allow", "GET, OPTIONS"))
+            .unwrap();
+        assert_eq!(
+            text(&mut c),
+            "HTTP/1.1 204 No Content\r\nAllow: GET, OPTIONS\r\n\
+             "
+            .to_owned()
+                + if host.is_none() {
+                    "Connection: close\r\n\r\n"
+                } else {
+                    "\r\n"
+                }
+        );
+    }
+}
+
+/// asterisk-form is for `OPTIONS` alone, and is that one octet.
+#[test]
+fn conn_api_asterisk_form_is_400_for_every_other_method_and_spelling() {
+    for wire in [
+        "GET * HTTP/1.1",
+        "HEAD * HTTP/1.1",
+        "POST * HTTP/1.1",
+        "options * HTTP/1.1",
+        "OPTIONS ** HTTP/1.1",
+        "OPTIONS */ HTTP/1.1",
+        "OPTIONS *?q HTTP/1.1",
+        "OPTIONS %2A HTTP/1.1",
+    ] {
+        let mut c = plain();
+        feed(&mut c, format!("{wire}\r\nHost: h\r\n\r\n").as_bytes());
+        assert_eq!(
+            next(&mut c),
+            Some(Ev::Failed(Failure::Head(ParseError::BadTarget))),
+            "{wire}"
+        );
+    }
+    // `parse_head` is as it was: it does not take `OPTIONS` at all.
+    assert_eq!(
+        parse_head(b"OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n", &Limits::default()),
+        Err(ParseError::MethodNotAllowed)
+    );
 }
 
 /// The two connections refuse the same bytes with the same bytes: there is one set of rules.
