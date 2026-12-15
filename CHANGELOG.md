@@ -2,6 +2,11 @@
 
 ## Unreleased (0.2.0)
 
+- `conn` module: a sans-I/O server connection for any method (`Connection`, `ConnConfig`, `ConnLimits`, `Event`,
+  `RequestHead`, `Response`). Request content is streamed with back-pressure and bounded; a request cut short is
+  reported as failed, never as complete; the program writes its own response (known length, chunked, or
+  close-delimited to HTTP/1.0); `Expect: 100-continue` is answered when the content is asked for. The program says
+  whether the transport is `Plain` or `Secure` and may attach a peer value. `CONNECT` is refused.
 - **Behaviour change:** a request with `Content-Type` lines of differing values is `400` and the connection closes
   (RFC 9110 8.3); 0.1.0 served it. Identical repeats are still accepted.
 - `Request::combined_header`: the lines of a list field joined with `, ` in order (RFC 9110 5.2).
