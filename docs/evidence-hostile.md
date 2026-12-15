@@ -159,3 +159,18 @@ comparing everything each returned: no difference. Two changes planted in the ne
 | M9 | the unit test's out-of-range argument replaced by 0 | the test fails: it is the argument that overflows |
 | M10 | the bound in `octets::consume` removed | `past_the_end_is_what_there_is` fails |
 | - | the two over-claim tests against `session.rs` and `client.rs` as before | both fail on a panic |
+
+## `hostile.truncate`, 2026-12-14
+
+Closed with the row's sentence narrowed to what a parser of a whole value can do, as the verdict above proposed. The
+suites were already there but for `conn`, which now has its own test over every prefix of six request shapes (content by
+length and chunked with extensions and trailers, `Expect`, `OPTIONS *`, a leading empty line).
+
+| Id | What was broken | Failing tests (`hostile_shared_split.rs`) |
+|---|---|---|
+| T1 | a head ending `CR LF CR` taken as complete | the waited-for, `conn` and session prefix tests |
+| T2 | chunked body done at the final CR | the chunked body and `conn` tests |
+| T3 | `conn` ends content one octet early | the `conn` test |
+| T4 | `conn` does not look for the end of the stream in content | the `conn` test |
+| T5 | `parse_head` takes a head ending in one CRLF | the `parse_head` and `conn` tests |
+| T6 | range end clamped to `len` | the value parser test |

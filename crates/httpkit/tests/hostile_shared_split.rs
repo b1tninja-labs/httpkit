@@ -1,8 +1,7 @@
 //! `hostile.differential` and `hostile.truncate`: every `smug.*` and `hdr.*` fixture in every
 //! split across `feed` calls, and every prefix of every input to every public parser.
 //!
-//! The session is the only parser that takes requests in pieces; `ChunkedDecoder` is the other
-//! incremental one. `parse_head`, `parse_authority`, `sanitize_path`, `evaluate_range` and
+//! The session and `conn` take requests in pieces; `ChunkedDecoder` is the other incremental one. `parse_head`, `parse_authority`, `sanitize_path`, `evaluate_range` and
 //! `parse_http_date` take a whole value, so they have prefixes but no splits.
 #![allow(missing_docs)]
 
@@ -17,7 +16,9 @@ use hostile_shared_corpus::{
 };
 use httpkit::{
     ChunkedDecoder, ChunkedError, ChunkedLimits, Limits, Progress, RangeOutcome, TrailerField,
-    evaluate_range, format_http_date, parse_head, parse_http_date, request::parse_authority,
+    conn::{ConnConfig, Connection, Event, Failure, Transport},
+    evaluate_range, format_http_date, parse_head, parse_http_date,
+    request::parse_authority,
     sanitize_path,
 };
 
@@ -295,6 +296,12 @@ fn hostile_truncate_every_prefix_of_the_value_parsers() {
             let _ = parse_authority(&a[..n]);
         }
     }
+    // Given the valid whole, a result.
+    assert_eq!(
+        evaluate_range(Some(ranges[0]), 1000),
+        RangeOutcome::Partial { start: 0, end: 100 }
+    );
+    assert!(sanitize_path(paths[0]).is_ok());
     assert!(parse_authority(authorities[0]).is_ok());
     assert!(parse_authority(authorities[1]).is_ok());
     assert!(parse_authority(authorities[2]).is_ok());
@@ -326,5 +333,66 @@ fn hostile_truncate_a_valid_chunked_body_is_done_only_at_its_last_octet() {
         let whole = decode(body, &[]);
         assert_eq!(whole.result, Ok(Progress::Done));
         assert_eq!(whole.consumed, Some(body.len()));
+    }
+}
+
+/// Whether the request ended, the failures, and everything sent, of a connection given `input`;
+/// `close` then reports the end of the stream.
+fn conn_events(c: &mut Connection, ended: &mut usize, failures: &mut Vec<Failure>) -> Vec<u8> {
+    while let Some(event) = c.poll_event() {
+        match event {
+            Event::End(_) => *ended += 1,
+            Event::Failed(f) => failures.push(f),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        let n = c.poll_transmit(&mut buf);
+        if n == 0 {
+            return out;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// No strict prefix of a request is taken for the request: it is waited for, and at the end of
+/// the stream it has failed as incomplete.
+#[test]
+fn hostile_truncate_a_request_through_conn_is_complete_only_at_its_last_octet() {
+    let requests = [
+        "GET /x HTTP/1.1\r\nHost: h\r\n\r\n",
+        "\r\nHEAD http://h/x?q=1 HTTP/1.0\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n",
+        "POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello",
+        "PUT /x HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nz",
+        "POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n\
+         3;a=\"b\"\r\nabc\r\nA\r\n0123456789\r\n0;z\r\nX-Sum: 1\r\n\r\n",
+    ];
+    for wire in requests {
+        for n in 0..=wire.len() {
+            let prefix = &wire.as_bytes()[..n];
+            let mut c = Connection::new(ConnConfig::default(), Transport::Plain);
+            assert_eq!(c.feed(prefix), n);
+            let (mut ended, mut failures) = (0, Vec::new());
+            conn_events(&mut c, &mut ended, &mut failures);
+            let whole = n == wire.len();
+            assert_eq!(
+                (ended, failures.len()),
+                (usize::from(whole), 0),
+                "{wire:?} {n}"
+            );
+            c.peer_closed();
+            let out = conn_events(&mut c, &mut ended, &mut failures);
+            // Nothing, or only the empty line that is ignored, is no request at all.
+            if whole || matches!(prefix, b"" | b"\r\n") {
+                assert_eq!(failures, [], "{wire:?} {n}");
+            } else {
+                assert_eq!(failures, [Failure::Incomplete], "{wire:?} {n}");
+                assert!(out.starts_with(b"HTTP/1.1 400 "), "{wire:?} {n}");
+            }
+            assert_eq!(ended, usize::from(whole), "{wire:?} {n}");
+        }
     }
 }
