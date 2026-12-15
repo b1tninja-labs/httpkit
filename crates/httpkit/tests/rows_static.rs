@@ -13,9 +13,7 @@ fn res_methods_known_methods_are_405_with_allow_and_nothing_is_executed() {
         "Content-Length: 5\r\n",
         "Expect: 100-continue\r\nContent-Length: 5\r\n",
     ];
-    for method in [
-        "OPTIONS", "POST", "PUT", "DELETE", "CONNECT", "TRACE", "PATCH",
-    ] {
+    for method in ["POST", "PUT", "DELETE", "CONNECT", "TRACE", "PATCH"] {
         for target in targets {
             for extra in fields {
                 for policy in policies() {
@@ -28,7 +26,7 @@ fn res_methods_known_methods_are_405_with_allow_and_nothing_is_executed() {
                         head.starts_with("HTTP/1.1 405 "),
                         "{method} {target}: {head}"
                     );
-                    assert_eq!(field(head, "Allow"), Some("GET, HEAD"), "{method}");
+                    assert_eq!(field(head, "Allow"), Some("GET, HEAD, OPTIONS"), "{method}");
                     assert_eq!(body, b"405 Method Not Allowed\n", "{method}");
                     assert!(closed, "{method}");
                 }

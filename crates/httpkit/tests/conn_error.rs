@@ -81,7 +81,7 @@ fn conn_error_close_every_head_error_is_the_fixed_response_and_closes() {
         (
             b"POST /x HTTP/1.1\r\nHost: h\r\n\r\n".to_vec(),
             "405 Method Not Allowed",
-            "Allow: GET, HEAD\r\n",
+            "Allow: GET, HEAD, OPTIONS\r\n",
         ),
         (
             request(&"A: b\r\n".repeat(64), ""),

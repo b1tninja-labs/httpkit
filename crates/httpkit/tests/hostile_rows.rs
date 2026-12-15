@@ -486,14 +486,18 @@ fn method_forms_are_501_405_or_400_and_never_normalised() {
         &rl(&"A".repeat(8000)),
         MethodNotImplemented,
     );
-    let known: &[&str] = &[
-        "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
-    ];
+    // `OPTIONS` is answered by the session (`res.options`, `tests/options.rs`), though
+    // `parse_head` still calls it a method it does not serve.
+    assert_eq!(
+        parse_head(rl("OPTIONS").as_bytes(), &Limits::default()),
+        Err(MethodNotAllowed)
+    );
+    let known: &[&str] = &["POST", "PUT", "DELETE", "CONNECT", "TRACE", "PATCH"];
     for m in known {
         refused(&format!("method {m}"), &rl(m), MethodNotAllowed);
         let r = run_one_shot(rl(m).as_bytes());
         assert!(
-            String::from_utf8_lossy(&r.out).contains("\r\nAllow: GET, HEAD\r\n"),
+            String::from_utf8_lossy(&r.out).contains("\r\nAllow: GET, HEAD, OPTIONS\r\n"),
             "{m}: 405 carries Allow"
         );
     }
@@ -592,7 +596,7 @@ fn method_forms_are_501_405_or_400_and_never_normalised() {
 /// asterisk-form; section 3.2.2 paragraph 9: "A server MUST accept the absolute-form"; paragraph 8:
 /// the origin server "MUST ignore the received Host header field (if any) and instead use the host
 /// information of the request-target". Sections 3.2.3 and 3.2.4 say authority-form is only for
-/// CONNECT and asterisk-form only for server-wide OPTIONS; neither is served here.
+/// CONNECT and asterisk-form only for server-wide OPTIONS; CONNECT is not served here.
 #[test]
 fn the_four_target_forms_are_served_refused_or_405() {
     let l = Limits::default();
@@ -624,6 +628,15 @@ fn the_four_target_forms_are_served_refused_or_405() {
         "absolute-form",
         "GET http://elsewhere/x HTTP/1.1\r\nHost: h\r\n\r\n",
     );
+    // Server-wide OPTIONS, in either form that names it (section 3.2.4), is answered here.
+    served(
+        "OPTIONS asterisk-form",
+        "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n",
+    );
+    served(
+        "OPTIONS absolute-form",
+        "OPTIONS http://h HTTP/1.1\r\nHost: h\r\n\r\n",
+    );
     // origin-form is the only form served for GET and HEAD; the rest of the table is refused with
     // the status the row names, never forwarded.
     let rl = |line: &str| format!("{line}\r\nHost: h\r\n\r\n");
@@ -632,16 +645,6 @@ fn the_four_target_forms_are_served_refused_or_405() {
         ("asterisk-form on HEAD", "HEAD * HTTP/1.1", BadTarget),
         ("authority-form on GET", "GET h:80 HTTP/1.1", BadTarget),
         ("authority-form on HEAD", "HEAD h:80 HTTP/1.1", BadTarget),
-        (
-            "OPTIONS asterisk-form",
-            "OPTIONS * HTTP/1.1",
-            MethodNotAllowed,
-        ),
-        (
-            "OPTIONS absolute-form",
-            "OPTIONS http://h HTTP/1.1",
-            MethodNotAllowed,
-        ),
         (
             "CONNECT authority-form",
             "CONNECT h:80 HTTP/1.1",

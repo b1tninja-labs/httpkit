@@ -46,6 +46,25 @@ const REQUEST_TIMEOUT: StatusLine = StatusLine {
     reason: "Request Timeout",
 };
 
+/// What `Allow` lists, on a `405` and on the answer to `OPTIONS`.
+const ALLOW: &str = "GET, HEAD, OPTIONS";
+
+/// The head of an `OPTIONS` request rewritten as the `GET` it is otherwise judged as, or `None`
+/// for any other method. [`Method`] is a public exhaustive enum, so it cannot say `OPTIONS`.
+/// Only the method and an asterisk-form target (RFC 9112 section 3.2.4) change.
+fn options_as_get(head: &[u8]) -> Option<Vec<u8>> {
+    let rest = head.strip_prefix(b"OPTIONS ")?;
+    let mut out = b"GET ".to_vec();
+    match rest.strip_prefix(b"* ") {
+        Some(after) => {
+            out.extend_from_slice(b"/ ");
+            out.extend_from_slice(after);
+        }
+        None => out.extend_from_slice(rest),
+    }
+    Some(out)
+}
+
 /// Chooses the `Content-Type` for a file. A plain function so [`Config`] stays `Copy`.
 pub type ContentTypeFn = fn(&SafePath) -> &'static str;
 
@@ -105,6 +124,8 @@ pub struct Session<P> {
     body: Option<Body>,
     body_policy: BodyPolicy,
     incoming: Option<Incoming>,
+    /// Whether the request in hand is an `OPTIONS` (see [`options_as_get`]).
+    options: bool,
     close_after: bool,
     closed: bool,
     now: Option<u64>,
@@ -138,6 +159,7 @@ impl<P: FileProvider> Session<P> {
             body: None,
             body_policy: BodyPolicy::Refuse,
             incoming: None,
+            options: false,
             close_after: false,
             closed: false,
             now: None,
@@ -424,7 +446,14 @@ impl<P: FileProvider> Session<P> {
             BodyPolicy::Refuse => parse_head,
             BodyPolicy::Drain(_) => parse_unframed,
         };
-        let parsed = parse(&self.inbuf[..end], &self.cfg.limits);
+        let options = options_as_get(&self.inbuf[..end]);
+        self.options = options.is_some();
+        let parsed = match &options {
+            // The head limit is on what arrived, which is longer than the rewritten copy.
+            Some(_) if end > self.cfg.limits.max_head => Err(ParseError::HeadTooLarge),
+            Some(head) => parse(head, &self.cfg.limits),
+            None => parse(&self.inbuf[..end], &self.cfg.limits),
+        };
         let head_only = self.inbuf.starts_with(b"HEAD ");
         self.inbuf.drain(..end);
         self.skipped_blank = false;
@@ -475,7 +504,7 @@ impl<P: FileProvider> Session<P> {
         if expect == Expectation::Continue {
             // A target that will be refused anyway gets its final status now, so the client need
             // not send the content (RFC 9110 section 10.1.1, paragraph 15).
-            if sanitize_path(&req.path).is_err() {
+            if !self.options && sanitize_path(&req.path).is_err() {
                 // The content will not be read, so the connection cannot be used again
                 // (RFC 9112 section 9.3, paragraph 7).
                 self.respond(&Request {
@@ -544,7 +573,7 @@ impl<P: FileProvider> Session<P> {
     fn fail_for(&mut self, err: ParseError, head_only: bool) {
         let status = Status::from_error_code(err.status());
         let extra: Vec<(&str, String)> = if status == Status::MethodNotAllowed {
-            vec![("Allow", "GET, HEAD".to_owned())]
+            vec![("Allow", ALLOW.to_owned())]
         } else {
             Vec::new()
         };
@@ -627,6 +656,14 @@ impl<P: FileProvider> Session<P> {
         let mut extra: Vec<(&str, String)> = Vec::new();
         if keep_alive_hdr {
             extra.push(("Connection", "keep-alive".to_owned()));
+        }
+        // No file is looked up, so the answer says nothing about what exists, and preconditions
+        // and `Range` are ignored (RFC 9110 sections 13.2.1 and 14.2).
+        if self.options {
+            extra.push(("Allow", ALLOW.to_owned()));
+            extra.push(("Content-Length", "0".to_owned()));
+            self.queue(Status::Ok, &extra, close, None);
+            return;
         }
         let Ok(path) = sanitize_path(&req.path) else {
             // A directory request: one trailing "/" on an otherwise good path.
