@@ -25,6 +25,7 @@ use std::io;
 
 use crate::body::{BodyPolicy, Expectation, Framing, expectation, framing};
 use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
+use crate::chunked_out::{self, encode_chunk, encode_last_chunk, framing_for_unknown_length};
 use crate::cond::{CondOutcome, EntityTag, Validators, evaluate_preconditions};
 use crate::date::format_http_date;
 use crate::lifecycle::{CloseReason, CloseStage, Deadline, DeadlineKind, Timeouts, rate_deadline};
@@ -48,6 +49,9 @@ const REQUEST_TIMEOUT: StatusLine = StatusLine {
 
 /// What `Allow` lists, on a `405` and on the answer to `OPTIONS`.
 const ALLOW: &str = "GET, HEAD, OPTIONS";
+
+/// The most content one chunk of a response carries.
+const CHUNK: usize = 8 * 1024;
 
 /// The head of an `OPTIONS` request rewritten as the `GET` it is otherwise judged as, or `None`
 /// for any other method. [`Method`] is a public exhaustive enum, so it cannot say `OPTIONS`.
@@ -96,7 +100,17 @@ impl Default for Config {
 struct Body {
     path: SafePath,
     offset: u64,
-    remaining: u64,
+    end: End,
+}
+
+/// How the content of a response ends.
+enum End {
+    /// After this many more octets, as `Content-Length` promised.
+    After(u64),
+    /// With the last chunk; content is read into this buffer and framed from it.
+    Chunked(Box<[u8]>),
+    /// With the close of the connection.
+    Close,
 }
 
 /// A request whose content is still arriving; it is answered when the last octet has.
@@ -640,7 +654,7 @@ impl<P: FileProvider> Session<P> {
             .unwrap_or_default()
         });
         self.head_pos = 0;
-        self.body = body.filter(|b| !refused && b.remaining > 0);
+        self.body = body.filter(|b| !refused && !matches!(b.end, End::After(0)));
         if close || refused {
             self.close_after = true;
         }
@@ -747,13 +761,29 @@ impl<P: FileProvider> Session<P> {
             None
         };
         let ctype = (self.cfg.content_types)(&path);
-        match evaluate_range(range_hdr, len) {
+        // Content of unknown length is only ever sent whole (RFC 9110 section 14.2, paragraph 3).
+        let range = if info.length_unknown {
+            RangeOutcome::Full
+        } else {
+            evaluate_range(range_hdr, len)
+        };
+        match range {
             RangeOutcome::Full => {
-                let mut h = vec![
-                    ("Content-Type", ctype.to_owned()),
-                    ("Content-Length", len.to_string()),
-                    ("Accept-Ranges", "bytes".to_owned()),
-                ];
+                let mut h = vec![("Content-Type", ctype.to_owned())];
+                let mut close = close;
+                let end = if !info.length_unknown {
+                    h.push(("Content-Length", len.to_string()));
+                    h.push(("Accept-Ranges", "bytes".to_owned()));
+                    End::After(len)
+                } else if framing_for_unknown_length(req.version) == chunked_out::Framing::Chunked {
+                    h.push(("Transfer-Encoding", "chunked".to_owned()));
+                    End::Chunked(vec![0; CHUNK].into_boxed_slice())
+                } else {
+                    // Only the close can end it, so keep-alive is not granted.
+                    extra.retain(|(n, _)| *n != "Connection");
+                    close = true;
+                    End::Close
+                };
                 if let Some(e) = etag {
                     h.push(("ETag", e.to_owned()));
                 }
@@ -764,7 +794,7 @@ impl<P: FileProvider> Session<P> {
                 let body = (!head_only).then_some(Body {
                     path,
                     offset: 0,
-                    remaining: len,
+                    end,
                 });
                 self.queue(Status::Ok, &h, close, body);
             }
@@ -790,7 +820,7 @@ impl<P: FileProvider> Session<P> {
                 let body = Body {
                     path,
                     offset: start,
-                    remaining: n,
+                    end: End::After(n),
                 };
                 self.queue(Status::PartialContent, &h, close, Some(body));
             }
@@ -803,7 +833,9 @@ impl<P: FileProvider> Session<P> {
     }
 
     /// Copies pending response bytes into `buf`, reading file content through the provider.
-    /// Returns the number of bytes written (zero when nothing is pending or `buf` is empty).
+    /// Returns the number of bytes written: zero when nothing is pending, when `buf` is empty, or
+    /// when content that ends with the close (see [`crate::FileInfo::unknown_length`]) turned out
+    /// to have ended.
     ///
     /// # Errors
     ///
@@ -818,29 +850,53 @@ impl<P: FileProvider> Session<P> {
                 self.head_pos += take;
                 n += take;
             } else if let Some(body) = self.body.as_mut() {
-                let want = usize::try_from(body.remaining)
-                    .unwrap_or(usize::MAX)
-                    .min(buf.len() - n);
-                let got =
-                    match self
-                        .provider
-                        .read_at(&body.path, body.offset, &mut buf[n..n + want])
-                    {
-                        Ok(0) => {
+                let room = match &mut body.end {
+                    End::After(left) => {
+                        let want = usize::try_from(*left)
+                            .unwrap_or(usize::MAX)
+                            .min(buf.len() - n);
+                        &mut buf[n..n + want]
+                    }
+                    End::Chunked(data) => &mut data[..],
+                    End::Close => &mut buf[n..],
+                };
+                let got = match self.provider.read_at(&body.path, body.offset, room) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        self.abort();
+                        return Err(e);
+                    }
+                };
+                body.offset += got as u64;
+                match &mut body.end {
+                    End::After(left) => {
+                        if got == 0 {
                             self.abort();
                             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
                         }
-                        Ok(g) => g,
-                        Err(e) => {
-                            self.abort();
-                            return Err(e);
+                        *left -= got as u64;
+                        n += got;
+                        if *left == 0 {
+                            self.body = None;
                         }
-                    };
-                body.offset += got as u64;
-                body.remaining -= got as u64;
-                n += got;
-                if body.remaining == 0 {
-                    self.body = None;
+                    }
+                    End::Chunked(data) => {
+                        // The framed chunk goes out the way a head does.
+                        self.head.clear();
+                        self.head_pos = 0;
+                        if got == 0 {
+                            encode_last_chunk(&mut self.head);
+                            self.body = None;
+                        } else {
+                            encode_chunk(&data[..got], &mut self.head);
+                        }
+                    }
+                    End::Close => {
+                        n += got;
+                        if got == 0 {
+                            self.body = None;
+                        }
+                    }
                 }
             } else {
                 // The response is complete.

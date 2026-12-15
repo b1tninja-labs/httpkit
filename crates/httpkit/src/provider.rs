@@ -10,8 +10,11 @@ use crate::sandbox::SafePath;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FileInfo {
-    /// The length in bytes.
+    /// The length in bytes; ignored when [`FileInfo::length_unknown`] is set.
     pub len: u64,
+    /// The length is not known before the content is read: the content ends where
+    /// [`FileProvider::read_at`] returns `Ok(0)`. See [`FileInfo::unknown_length`].
+    pub length_unknown: bool,
     /// The entity tag as it is sent, quotes and any `W/` included (`cond::weak_etag` renders one).
     pub etag: Option<String>,
     /// The modification time in seconds since the Unix epoch.
@@ -27,9 +30,30 @@ impl FileInfo {
     pub fn new(len: u64) -> Self {
         Self {
             len,
+            length_unknown: false,
             etag: None,
             last_modified: None,
             last_modified_is_strong: false,
+        }
+    }
+
+    /// A file, or generated content, whose length is not known before the response head is
+    /// sent. The session asks [`FileProvider::read_at`] for successive pieces until one is
+    /// `Ok(0)`, sends an HTTP/1.1 client `Transfer-Encoding: chunked`, and closes the connection
+    /// after the content for an HTTP/1.0 client. `Range` is ignored for it.
+    ///
+    /// Only [`FileProvider::file_info`] can say this; a provider that does so overrides it, and
+    /// the session does not then call its [`FileProvider::file_len`].
+    ///
+    /// `read_at` is not asked to wait and try again: it blocks until it has something, and any
+    /// error aborts the connection. To an HTTP/1.1 client the content is then visibly cut short.
+    /// To an HTTP/1.0 client an orderly close looks like the end, so a caller whose
+    /// [`crate::Session::poll_transmit`] fails should reset the connection if it can.
+    #[must_use]
+    pub fn unknown_length() -> Self {
+        Self {
+            length_unknown: true,
+            ..Self::new(0)
         }
     }
 
@@ -71,8 +95,10 @@ pub trait FileProvider {
     }
 
     /// Reads up to `buf.len()` bytes starting at `offset`. Returning `Ok(0)` for an offset below
-    /// the length reported by [`FileProvider::file_len`] is an error condition (the file shrank):
-    /// the server aborts the connection because the `Content-Length` is already promised.
+    /// the reported length is an error condition (the file shrank): the server aborts the
+    /// connection because the `Content-Length` is already promised. For content of
+    /// [unknown length](FileInfo::unknown_length), `Ok(0)` is instead how it ends; the offsets
+    /// asked for then only ever increase by what the previous call returned.
     ///
     /// # Errors
     ///
