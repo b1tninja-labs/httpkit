@@ -39,6 +39,7 @@ pub mod cond;
 pub mod conn;
 pub mod date;
 pub mod lifecycle;
+mod message;
 mod octets;
 pub mod provider;
 pub mod range;

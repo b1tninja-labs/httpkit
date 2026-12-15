@@ -101,8 +101,8 @@ use core::ops::ControlFlow;
 use std::io::{self, Read, Write};
 
 use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
-use crate::octets;
 use crate::request::{Version, parse_authority, parse_content_length};
+use crate::{message, octets};
 
 /// Limits on what a server may send. Exceeding one is an error, never a truncation; a value equal
 /// to the limit is accepted.
@@ -713,18 +713,6 @@ struct Head {
     response: Response,
 }
 
-/// `tchar` of RFC 9110 section 5.6.2 paragraph 2.
-fn is_token(s: &[u8]) -> bool {
-    !s.is_empty()
-        && s.iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
-
-/// HTAB, SP, VCHAR or obs-text.
-fn is_text(b: u8) -> bool {
-    b == b'\t' || (b >= b' ' && b != 0x7F)
-}
-
 /// `origin-form = absolute-path [ "?" query ]` (RFC 9112 section 3.2.1 paragraph 2), where
 /// `absolute-path = 1*( "/" segment )` (RFC 9110 section 4.1 paragraph 3), `segment = *pchar` and
 /// `query = *( pchar / "/" / "?" )` (RFC 3986 sections 3.3 and 3.4). The first `?` starts the query
@@ -750,7 +738,7 @@ fn is_origin_form(target: &str) -> bool {
 
 /// Checks everything a caller supplies, returning whether it asks to close.
 fn check_request(spec: &RequestSpec<'_>) -> Result<bool, ClientError> {
-    if !is_token(spec.method.as_bytes()) || spec.method == "CONNECT" {
+    if !message::is_token(spec.method.as_bytes()) || spec.method == "CONNECT" {
         return Err(ClientError::InvalidMethod);
     }
     // asterisk-form is only for a server-wide OPTIONS (RFC 9112 section 3.2.4).
@@ -763,10 +751,10 @@ fn check_request(spec: &RequestSpec<'_>) -> Result<bool, ClientError> {
     }
     let mut close = false;
     for (name, value) in spec.headers {
-        if !is_token(name.as_bytes()) {
+        if !message::is_token(name.as_bytes()) {
             return Err(ClientError::InvalidHeaderName);
         }
-        if !value.bytes().all(|b| b.is_ascii() && is_text(b)) {
+        if !value.bytes().all(message::is_field_text_ascii) {
             return Err(ClientError::InvalidHeaderValue);
         }
         let is = |other: &str| name.eq_ignore_ascii_case(other);
@@ -829,7 +817,7 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
         [b' ', reason @ ..] => reason,
         _ => return Err(ClientError::BadStatusLine),
     };
-    if !reason.iter().all(|&x| is_text(x)) {
+    if !reason.iter().all(|&x| message::is_field_text(x)) {
         return Err(ClientError::BadStatusLine);
     }
     // A higher minor version is read as 1.1 (RFC 9110 section 2.5).
@@ -851,7 +839,7 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
             let Some((_, value)) = headers.last_mut() else {
                 return Err(ClientError::BadFieldLine);
             };
-            if !line.iter().all(|&x| is_text(x)) {
+            if !line.iter().all(|&x| message::is_field_text(x)) {
                 return Err(ClientError::BadFieldLine);
             }
             value.push(' ');
@@ -868,7 +856,7 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
         let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
             return Err(ClientError::BadFieldLine);
         };
-        if !is_token(name) || !value.iter().all(|&x| is_text(x)) {
+        if !message::is_token(name) || !value.iter().all(|&x| message::is_field_text(x)) {
             return Err(ClientError::BadFieldLine);
         }
         let name = name.iter().map(|&x| char::from(x.to_ascii_lowercase()));
@@ -927,7 +915,7 @@ fn body_phase(head: &Head, limits: &ClientLimits) -> Result<Phase, ClientError> 
             };
             // A name that is not a token, as `chunked` and whatever was folded onto it, names no
             // coding.
-            if !is_token(name.as_bytes()) {
+            if !message::is_token(name.as_bytes()) {
                 return Err(ClientError::BadTransferEncoding);
             }
             // Names are case-insensitive (section 7 paragraph 2); chunked has no parameters
