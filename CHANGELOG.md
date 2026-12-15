@@ -2,6 +2,9 @@
 
 ## Unreleased (0.2.0)
 
+- The library denies the constructs that can panic (indexing, slicing, unchecked arithmetic, `unwrap`, `expect`,
+  `panic!`) outside tests. **Behaviour change**, for code that breaks a trait's contract only: a `FileProvider` or a
+  `Read` that reports more octets than the buffer it was given holds is an `InvalidData` error (it panicked).
 - `conn` module: a sans-I/O server connection for any method (`Connection`, `ConnConfig`, `ConnLimits`, `Event`,
   `RequestHead`, `Response`). Request content is streamed with back-pressure and bounded; a request cut short is
   reported as failed, never as complete; the program writes its own response (known length, chunked, or

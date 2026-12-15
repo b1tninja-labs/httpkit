@@ -127,3 +127,35 @@ string literal, passed.
 | D2 | `hostile.differential` | chunk data treated as ended when a read ends | killed: `hostile_differential_every_chunked_fixture_in_every_split` |
 | F1 | `hostile.fuzz` | a `Server` field added to responses | killed: both `hostile_fuzz_*` tests |
 | F2 | `hostile.fuzz` | the sandbox refusal replaced by `expect` | killed: `hostile_fuzz_mutated_and_spliced_fixtures_through_the_session` |
+
+## `hostile.panic`, 2026-12-14
+
+Closed. `crates/httpkit/src/lib.rs` denies, outside tests, `arithmetic_side_effects`, `expect_used`,
+`indexing_slicing`, `panic`, `string_slice`, `todo`, `unimplemented`, `unreachable` and `unwrap_used`. The gate is
+`cargo clippy`; `cargo test` alone does not run it, so `tests/lint.rs` checks that the list is there. The library had
+about 300 flagged sites. All were rewritten but two functions, `civil_from_days` and `days_from_civil` in `date.rs`,
+which keep an `allow` with the invariant in their comment and a unit test that calls each outside it and overflows (only
+with debug assertions, where overflow panics).
+
+What clippy does not see (`assert!` and its family, `drain`, `copy_from_slice`, `split_at`, `split_off`, `remove`,
+`insert` and others) `tests/lint.rs` refuses by name, with `src/octets.rs` holding the bounded forms. What neither sees:
+an allocation that fails aborts (`hostile.alloc` bounds what a peer can ask for), and a panic inside a program's own
+`FileProvider`, content-type function or `Read` is that program's. `httpkit-cli` is not covered: the row is about the
+library.
+
+No behaviour change, except for code that breaks a trait's contract: a `FileProvider::read_at` or a `Read::read` that
+returns more than the length of the buffer it was given is now an `InvalidData` error. Checked beyond the suites by
+running the library before and after the change side by side, outside the repository, over 300,000 seeded inputs
+through `parse_head`, the value parsers, the preconditions, `Session`, `conn`, the client and the chunked decoder, and
+comparing everything each returned: no difference. Two changes planted in the new copy were each found.
+
+| Id | What was broken | Result |
+|---|---|---|
+| M1, M2, M3 | an `unwrap`, an index, an addition planted in `range.rs` | `cargo clippy` fails |
+| M4 | `unwrap_used` removed from the deny list | `hostile_panic_the_lints_are_denied_and_no_other_exception_exists` fails |
+| M5 | an `allow(clippy::indexing_slicing)` added | the same test fails |
+| M6, M7 | an `assert!`, a `drain` planted | `hostile_panic_the_sources_use_no_panicking_macro_or_slice_method` fails |
+| M8 | the range check of `format_http_date` removed | `date_out_of_range_is_an_error` fails on the overflow |
+| M9 | the unit test's out-of-range argument replaced by 0 | the test fails: it is the argument that overflows |
+| M10 | the bound in `octets::consume` removed | `past_the_end_is_what_there_is` fails |
+| - | the two over-claim tests against `session.rs` and `client.rs` as before | both fail on a panic |

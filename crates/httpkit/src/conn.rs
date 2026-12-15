@@ -102,6 +102,7 @@ use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress, Trai
 use crate::chunked_out::{self, encode_chunk, encode_last_chunk, framing_for_unknown_length};
 use crate::date::format_http_date;
 use crate::lifecycle::{CloseReason, CloseStage, Deadline, DeadlineKind, Timeouts, deadline};
+use crate::octets;
 use crate::request::{
     Authority, Delimited, Limits, ParseError, Version, delimit_head, parse_parts,
 };
@@ -539,7 +540,7 @@ impl<P> Connection<P> {
     }
 
     fn pending(&self) -> usize {
-        self.out.len() - self.out_pos
+        self.out.len().saturating_sub(self.out_pos)
     }
 
     /// Whether bytes are waiting for [`Connection::poll_transmit`].
@@ -615,7 +616,7 @@ impl<P> Connection<P> {
         if !self.received && !data.is_empty() {
             self.received = true;
             // RFC 9112 section 9.7 paragraph 2: a TLS client speaks first, with a ClientHello.
-            if self.transport == Transport::Plain && data[0] == TLS_HANDSHAKE {
+            if self.transport == Transport::Plain && data.first() == Some(&TLS_HANDSHAKE) {
                 self.reason = Some(CloseReason::TlsOnPlainPort);
                 self.abort();
                 return data.len();
@@ -627,7 +628,7 @@ impl<P> Connection<P> {
             _ => limits.head.max_head.saturating_add(1),
         };
         let take = cap.saturating_sub(self.inbuf.len()).min(data.len());
-        self.inbuf.extend_from_slice(&data[..take]);
+        self.inbuf.extend_from_slice(octets::upto(data, take));
         self.sync();
         take
     }
@@ -720,14 +721,15 @@ impl<P> Connection<P> {
         };
         // CONNECT asks for a tunnel, and a 2xx to it would be taken for one (RFC 9112 section 6.3
         // item 2); there is none here.
-        let parsed = parse_parts(&self.inbuf[..end], &self.cfg.limits.head, scheme, |m| {
+        let head = octets::upto(&self.inbuf, end);
+        let parsed = parse_parts(head, &self.cfg.limits.head, scheme, |m| {
             if m == "CONNECT" {
                 Err(ParseError::MethodNotImplemented)
             } else {
                 Ok(m.to_owned())
             }
         });
-        self.inbuf.drain(..end);
+        octets::consume(&mut self.inbuf, end);
         self.skipped_blank = false;
         let parts = match parsed {
             Ok(p) => p,
@@ -799,8 +801,9 @@ impl<P> Connection<P> {
                 let n = usize::try_from(*left)
                     .unwrap_or(usize::MAX)
                     .min(self.inbuf.len());
-                self.piece.extend(self.inbuf.drain(..n));
-                *left -= n as u64;
+                self.piece.extend_from_slice(octets::upto(&self.inbuf, n));
+                octets::consume(&mut self.inbuf, n);
+                *left = left.saturating_sub(n as u64);
                 self.body_received = self.body_received.saturating_add(n as u64);
                 if *left == 0 {
                     complete = Some(Vec::new());
@@ -810,7 +813,7 @@ impl<P> Connection<P> {
                 let piece = &mut self.piece;
                 match decoder.feed_with(&self.inbuf, |data| piece.extend_from_slice(data)) {
                     Ok((n, progress)) => {
-                        self.inbuf.drain(..n);
+                        octets::consume(&mut self.inbuf, n);
                         self.body_received = self.body_received.saturating_add(n as u64);
                         if progress == Progress::Done {
                             complete = Some(decoder.take_trailers());
@@ -1030,18 +1033,20 @@ impl<P> Connection<P> {
         let n = room.saturating_sub(pending).min(data.len());
         if n > 0 {
             // What has been handed out makes way for what comes.
-            self.out.drain(..self.out_pos);
+            octets::consume(&mut self.out, self.out_pos);
             self.out_pos = 0;
         }
         match writing {
             Writing::Chunked => {
-                encode_chunk(&data[..n], &mut self.out);
+                encode_chunk(octets::upto(data, n), &mut self.out);
             }
             Writing::Length(left) => {
-                *left -= n as u64;
-                self.out.extend_from_slice(&data[..n]);
+                *left = left.saturating_sub(n as u64);
+                self.out.extend_from_slice(octets::upto(data, n));
             }
-            Writing::Close | Writing::Discard => self.out.extend_from_slice(&data[..n]),
+            Writing::Close | Writing::Discard => {
+                self.out.extend_from_slice(octets::upto(data, n));
+            }
         }
         self.sync();
         Ok(n)
@@ -1095,9 +1100,8 @@ impl<P> Connection<P> {
         if self.closed {
             return 0;
         }
-        let n = self.pending().min(buf.len());
-        buf[..n].copy_from_slice(&self.out[self.out_pos..self.out_pos + n]);
-        self.out_pos += n;
+        let n = octets::copy(buf, octets::after(&self.out, self.out_pos));
+        self.out_pos = self.out_pos.saturating_add(n);
         if self.pending() == 0 {
             self.out.clear();
             self.out_pos = 0;

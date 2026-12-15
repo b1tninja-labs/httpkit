@@ -101,6 +101,7 @@ use core::ops::ControlFlow;
 use std::io::{self, Read, Write};
 
 use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
+use crate::octets;
 use crate::request::{Version, parse_authority, parse_content_length};
 
 /// Limits on what a server may send. Exceeding one is an error, never a truncation; a value equal
@@ -426,21 +427,20 @@ impl ClientConnection {
     /// accepted to [`ClientConnection::advance_transmit`].
     #[must_use]
     pub fn pending_transmit(&self) -> &[u8] {
-        &self.out[self.out_pos..]
+        octets::after(&self.out, self.out_pos)
     }
 
     /// Counts the first `n` octets of [`ClientConnection::pending_transmit`] as sent. An `n` past
     /// the end counts all of them.
     pub fn advance_transmit(&mut self, n: usize) {
-        self.out_pos += n.min(self.out.len() - self.out_pos);
+        let n = n.min(self.out.len().saturating_sub(self.out_pos));
+        self.out_pos = self.out_pos.saturating_add(n);
     }
 
     /// Copies request octets still to be written into `buf` and returns how many: zero when there
     /// are none or `buf` is empty. Octets returned here count as sent.
     pub fn poll_transmit(&mut self, buf: &mut [u8]) -> usize {
-        let rest = self.pending_transmit();
-        let n = rest.len().min(buf.len());
-        buf[..n].copy_from_slice(&rest[..n]);
+        let n = octets::copy(buf, self.pending_transmit());
         self.advance_transmit(n);
         n
     }
@@ -463,7 +463,7 @@ impl ClientConnection {
         let mut rest = data;
         while self.failed.is_none() && !rest.is_empty() {
             match self.step(rest) {
-                Ok(n) => rest = &rest[n..],
+                Ok(n) => rest = octets::after(rest, n),
                 Err(e) => {
                     self.fail(e);
                 }
@@ -602,13 +602,18 @@ impl ClientConnection {
         self.started = true;
         let (used, done) = match &mut self.phase {
             Phase::Idle => return Err(ClientError::UnsolicitedData),
-            Phase::Head => return self.head_octet(data[0]).map(|()| 1),
+            // `data` is not empty.
+            Phase::Head => {
+                return data
+                    .first()
+                    .map_or(Ok(0), |&b| self.head_octet(b).map(|()| 1));
+            }
             Phase::Length(left) => {
                 let take = data.len().min(*left);
                 if let Some(r) = &mut self.current {
-                    r.body.extend_from_slice(&data[..take]);
+                    r.body.extend_from_slice(octets::upto(data, take));
                 }
-                *left -= take;
+                *left = left.saturating_sub(take);
                 (take, *left == 0)
             }
             Phase::Chunked(decoder) => {
@@ -627,7 +632,7 @@ impl ClientConnection {
             }
             Phase::UntilClose => {
                 if let Some(r) = &mut self.current {
-                    if data.len() > self.limits.max_body - r.body.len() {
+                    if data.len() > self.limits.max_body.saturating_sub(r.body.len()) {
                         return Err(ClientError::BodyTooLarge);
                     }
                     r.body.extend_from_slice(data);
@@ -677,7 +682,7 @@ impl ClientConnection {
             if self.interim >= self.limits.max_interim {
                 return Err(ClientError::TooManyInterim);
             }
-            self.interim += 1;
+            self.interim = self.interim.saturating_add(1);
             return Ok(());
         }
         // Section 9.3 paragraph 3.
@@ -795,7 +800,7 @@ fn field_text(line: &[u8]) -> String {
 /// `status-line *( field-line CRLF ) CRLF`, in which every CR and LF is already known to be part
 /// of a CRLF pair.
 fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientError> {
-    let mut lines = head[..head.len() - 4]
+    let mut lines = octets::upto(head, head.len().saturating_sub(4))
         .split(|&b| b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let status_line = lines.next().unwrap_or_default();
@@ -831,9 +836,10 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
     if *major != b'1' {
         return Err(ClientError::UnsupportedVersion);
     }
-    let status = [a, b, c]
-        .iter()
-        .fold(0, |n, &&d| n * 10 + u16::from(d - b'0'));
+    let status = [a, b, c].iter().fold(0u16, |n, &&d| {
+        n.saturating_mul(10)
+            .saturating_add(u16::from(d.wrapping_sub(b'0')))
+    });
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut folded = false;
@@ -858,8 +864,8 @@ fn parse_response_head(head: &[u8], max_fields: usize) -> Result<Head, ClientErr
         }
         // Whitespace before the colon (section 5.1 paragraph 2) makes the name something other
         // than a token.
-        let colon = line.iter().position(|&x| x == b':');
-        let Some((name, value)) = colon.map(|i| (&line[..i], &line[i + 1..])) else {
+        let mut parts = line.splitn(2, |&x| x == b':');
+        let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
             return Err(ClientError::BadFieldLine);
         };
         if !is_token(name) || !value.iter().all(|&x| is_text(x)) {
@@ -1137,7 +1143,7 @@ fn send<S: Write + ?Sized>(
         proceed(check)?;
         // In pieces, so that `check` is heard while a large request goes out.
         let rest = connection.pending_transmit();
-        match stream.write(&rest[..rest.len().min(4096)]) {
+        match stream.write(octets::upto(rest, 4096)) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
             Ok(n) => connection.advance_transmit(n),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -1160,7 +1166,13 @@ fn receive<S: Read + ?Sized>(
         proceed(check)?;
         let (fed, closed) = match stream.read(&mut buf) {
             Ok(0) => (connection.finish(), true),
-            Ok(n) => (connection.feed(&buf[..n]).map(|_| ()), false),
+            // A `Read` that claims more than the buffer holds is broken.
+            Ok(n) => {
+                let data = buf
+                    .get(..n)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+                (connection.feed(data).map(|_| ()), false)
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };

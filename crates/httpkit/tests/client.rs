@@ -1232,3 +1232,32 @@ fn exchange_with_is_checked_before_every_call_into_the_stream() {
     .unwrap_err();
     assert!(matches!(error, ExchangeError::Cancelled), "{error}");
 }
+
+/// A stream whose `read` says it gave more than the buffer holds, against the contract of `Read`.
+struct Overclaims;
+
+impl Read for Overclaims {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        Ok(buf.len() + 1)
+    }
+}
+
+impl Write for Overclaims {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn hostile_panic_a_stream_that_claims_more_than_it_was_given_is_an_error() {
+    let mut connection = ClientConnection::new(ClientLimits::default());
+    let error = exchange(&mut connection, &mut Overclaims, &spec("GET", "/")).unwrap_err();
+    assert!(
+        matches!(&error, ExchangeError::Io(e) if e.kind() == io::ErrorKind::InvalidData),
+        "{error:?}"
+    );
+    assert!(!connection.is_reusable());
+}

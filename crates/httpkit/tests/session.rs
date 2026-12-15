@@ -5,7 +5,7 @@ mod common;
 use std::io;
 
 use common::{A_EFI_LEN, BIG_LEN, drive, drive_whole, files, get, parse_responses, pattern};
-use httpkit::{Config, FileProvider, Limits, SafePath, Session};
+use httpkit::{Config, FileInfo, FileProvider, Limits, SafePath, Session};
 
 #[test]
 fn simple_get_and_content_headers() {
@@ -382,4 +382,37 @@ fn date_is_sent_only_when_the_caller_supplies_a_time() {
     }
     // A time the formatter cannot represent sends no Date.
     assert!(!run(Some(u64::MAX), ok).contains("\r\nDate:"));
+}
+
+/// A provider that says it read more than the buffer it was given holds.
+struct Overclaims(Option<FileInfo>);
+
+impl FileProvider for Overclaims {
+    fn file_len(&self, _: &SafePath) -> io::Result<Option<u64>> {
+        Ok(Some(10))
+    }
+    fn file_info(&self, _: &SafePath) -> io::Result<Option<FileInfo>> {
+        Ok(self.0.clone())
+    }
+    fn read_at(&self, _: &SafePath, _: u64, buf: &mut [u8]) -> io::Result<usize> {
+        Ok(buf.len() + 1)
+    }
+}
+
+/// Under each of the three ways content ends, it is an error and the connection is dropped, not a
+/// panic.
+#[test]
+fn hostile_panic_a_provider_that_claims_more_than_it_was_asked_for_is_an_error() {
+    for (info, version) in [
+        (FileInfo::new(10), "1.1"),
+        (FileInfo::unknown_length(), "1.1"),
+        (FileInfo::unknown_length(), "1.0"),
+    ] {
+        let mut s = Session::new(Overclaims(Some(info)), Config::default());
+        s.feed(format!("GET /a HTTP/{version}\r\nHost: h\r\n\r\n").as_bytes());
+        let mut buf = [0u8; 512];
+        let error = s.poll_transmit(&mut buf).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{version}");
+        assert!(s.should_close() && !s.has_output());
+    }
 }

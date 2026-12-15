@@ -14,6 +14,8 @@
 use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::octets;
+
 /// Size limits applied while parsing. Exceeding one is a refusal, never a truncation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -213,7 +215,7 @@ fn is_tchar(b: u8) -> bool {
 /// implements SHOULD be 501); otherwise the target is, and the answer is 414 (same paragraph, MUST).
 /// Only the first `limit + 1` octets are read, so the answer cannot depend on how the line arrived.
 pub(crate) fn overlong_request_line(line: &[u8], limit: usize) -> ParseError {
-    let probe = &line[..line.len().min(limit.saturating_add(1))];
+    let probe = octets::upto(line, limit.saturating_add(1));
     if probe.iter().all(|&b| is_tchar(b)) {
         ParseError::MethodNotImplemented
     } else {
@@ -235,24 +237,17 @@ fn is_sub_delim(b: u8) -> bool {
 
 /// RFC 3986 `pchar`, with `%` handled separately, plus the extra characters allowed in the part.
 fn valid_pct_string(s: &str, extra: &[u8]) -> bool {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
+    let mut octets = s.bytes();
+    while let Some(c) = octets.next() {
         if c == b'%' {
-            if i + 2 >= b.len() {
+            if !(0..2).all(|_| octets.next().is_some_and(|h| h.is_ascii_hexdigit())) {
                 return false;
             }
-            if !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit() {
-                return false;
-            }
-            i += 3;
             continue;
         }
         if !(is_unreserved(c) || is_sub_delim(c) || c == b':' || c == b'@' || extra.contains(&c)) {
             return false;
         }
-        i += 1;
     }
     true
 }
@@ -269,9 +264,7 @@ fn valid_pct_string(s: &str, extra: &[u8]) -> bool {
 /// Returns [`ParseError::BadHost`].
 pub fn parse_authority(s: &str) -> Result<Authority, ParseError> {
     let (host_part, port_part) = if let Some(rest) = s.strip_prefix('[') {
-        let end = rest.find(']').ok_or(ParseError::BadHost)?;
-        let lit = &rest[..end];
-        let after = &rest[end + 1..];
+        let (lit, after) = rest.split_once(']').ok_or(ParseError::BadHost)?;
         let v6: Ipv6Addr = lit.parse().map_err(|_| ParseError::BadHost)?;
         let port = match after {
             "" => None,
@@ -318,26 +311,25 @@ struct Target {
 
 /// `scheme` is the one an absolute-form target may name, with its `://`.
 fn parse_target(t: &str, scheme: &str) -> Result<Target, ParseError> {
-    let (rest, authority) = if t.starts_with('/') {
-        (t, None)
-    } else if t.len() > scheme.len()
-        && t.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
-    {
-        let after = &t[scheme.len()..];
-        let end = after.find(['/', '?']).unwrap_or(after.len());
-        let auth = parse_authority(&after[..end]).map_err(|_| ParseError::BadTarget)?;
-        let tail = &after[end..];
-        // origin-form requires "/" for an empty path (RFC 9112 section 3.2.1, paragraph 3).
-        let tail = if tail.starts_with('?') || tail.is_empty() {
-            format!("/{tail}")
-        } else {
-            tail.to_owned()
-        };
-        return finish_target(&tail, Some(auth));
-    } else {
+    if t.starts_with('/') {
+        return finish_target(t, None);
+    }
+    let Some((_, after)) = t
+        .split_at_checked(scheme.len())
+        .filter(|(named, after)| !after.is_empty() && named.eq_ignore_ascii_case(scheme))
+    else {
         return Err(ParseError::BadTarget);
     };
-    finish_target(rest, authority)
+    let end = after.find(['/', '?']).unwrap_or(after.len());
+    let (authority, tail) = after.split_at_checked(end).unwrap_or((after, ""));
+    let auth = parse_authority(authority).map_err(|_| ParseError::BadTarget)?;
+    // origin-form requires "/" for an empty path (RFC 9112 section 3.2.1, paragraph 3).
+    let tail = if tail.starts_with('?') || tail.is_empty() {
+        format!("/{tail}")
+    } else {
+        tail.to_owned()
+    };
+    finish_target(&tail, Some(auth))
 }
 
 fn finish_target(rest: &str, authority: Option<Authority>) -> Result<Target, ParseError> {
@@ -403,11 +395,15 @@ fn parse_request_line<M>(
     scheme: &str,
     classify: impl FnOnce(&str) -> Result<M, ParseError>,
 ) -> Result<(M, Version, Target), ParseError> {
-    let parts: Vec<&str> = request_line.split(' ').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+    let mut parts = request_line.split(' ');
+    let (Some(method_s), Some(target_s), Some(version_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ParseError::BadRequestLine);
+    };
+    if method_s.is_empty() || target_s.is_empty() || version_s.is_empty() {
         return Err(ParseError::BadRequestLine);
     }
-    let (method_s, target_s, version_s) = (parts[0], parts[1], parts[2]);
     if !is_token(method_s) {
         return Err(ParseError::BadMethod);
     }
@@ -417,16 +413,18 @@ fn parse_request_line<M>(
         "HTTP/1.0" => Version::Http10,
         // A higher minor version of a major version this server implements is processed as the
         // highest one it conforms to (RFC 9110 section 6.2, paragraph 8).
-        v if v.len() == 8 && v.starts_with("HTTP/1.") && matches!(v.as_bytes()[7], b'2'..=b'9') => {
+        v if v.len() == 8
+            && v.starts_with("HTTP/1.")
+            && matches!(v.as_bytes().get(7), Some(b'2'..=b'9')) =>
+        {
             Version::Http11
         }
         v => {
-            let b = v.as_bytes();
-            let well_formed = b.len() == 8
-                && v.starts_with("HTTP/")
-                && b[5].is_ascii_digit()
-                && b[6] == b'.'
-                && b[7].is_ascii_digit();
+            let well_formed = matches!(
+                v.as_bytes(),
+                [b'H', b'T', b'T', b'P', b'/', major, b'.', minor]
+                    if major.is_ascii_digit() && minor.is_ascii_digit()
+            );
             return Err(if well_formed {
                 ParseError::VersionNotSupported
             } else {
@@ -573,7 +571,7 @@ pub(crate) fn parse_parts<M>(
         .unwrap_or(head.len());
     if first_line > limits.max_request_line {
         return Err(overlong_request_line(
-            &head[..first_line],
+            octets::upto(head, first_line),
             limits.max_request_line,
         ));
     }
@@ -594,8 +592,8 @@ pub(crate) fn parse_parts<M>(
     let mut lines = core::iter::from_fn(|| {
         let current = rest?;
         let found = current.windows(2).position(|w| w == b"\r\n");
-        rest = found.map(|end| &current[end + 2..]);
-        let line = found.map_or(current, |end| &current[..end]);
+        rest = found.map(|end| octets::after(current, end.saturating_add(2)));
+        let line = found.map_or(current, |end| octets::upto(current, end));
         Some(core::str::from_utf8(line).map_err(|_| ParseError::BadByte))
     });
     let request_line = lines.next().unwrap_or(Ok(""))?;
@@ -692,7 +690,7 @@ pub(crate) fn delimit_head(
             return Delimited::Refused(ParseError::BadRequestLine);
         }
         *skipped_blank = true;
-        buf.drain(..2);
+        octets::consume(buf, 2);
         if buf.starts_with(b"\r\n") {
             return Delimited::Refused(ParseError::BadRequestLine);
         }
@@ -701,7 +699,7 @@ pub(crate) fn delimit_head(
     // bare LF check, so that a later bare LF cannot turn a 414 into a 400. A CR that ends the bytes
     // read so far is the start of the terminator, not part of the line.
     let lf = buf.iter().position(|&b| b == b'\n');
-    let first = &buf[..lf.unwrap_or(buf.len())];
+    let first = octets::upto(buf, lf.unwrap_or(buf.len()));
     let line_len = first
         .strip_suffix(b"\r")
         .filter(|l| !l.contains(&b'\r'))
@@ -709,23 +707,25 @@ pub(crate) fn delimit_head(
         .len();
     if line_len > limits.max_request_line {
         return Delimited::Refused(overlong_request_line(
-            &buf[..line_len],
+            octets::upto(buf, line_len),
             limits.max_request_line,
         ));
     }
     let term = buf.windows(4).position(|w| w == b"\r\n\r\n");
     // A bare LF can never be part of a valid head: refuse now. Only the head being read is
     // examined, not later pipelined requests.
-    let scope = term.map_or(buf.len(), |p| p + 4);
-    let bare_lf = buf[..scope]
+    let scope = term.map_or(buf.len(), |p| p.saturating_add(4));
+    let head = octets::upto(buf, scope);
+    // Each octet with the one before it; the first follows nothing.
+    let bare_lf = head
         .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b'\n' && (i == 0 || buf[i - 1] != b'\r'));
+        .zip(core::iter::once(&0).chain(head))
+        .any(|(&b, &before)| b == b'\n' && before != b'\r');
     if bare_lf {
         return Delimited::Refused(ParseError::BareCrOrLf);
     }
     match term {
-        Some(pos) => Delimited::Head(pos + 4),
+        Some(pos) => Delimited::Head(pos.saturating_add(4)),
         None if buf.len() > limits.max_head => Delimited::Refused(ParseError::HeadTooLarge),
         None => Delimited::NeedMore,
     }

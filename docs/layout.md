@@ -7,4 +7,8 @@ directory under `crates/`.
 - Library code lives under `src/`; keep `lib.rs` to module declarations and re-exports.
 - Integration tests live in `tests/` and use only the public API. Unit tests sit beside the code in
   `#[cfg(test)]` modules.
-- Lints are configured in the manifest (`[lints]`), not with `#![...]` attributes scattered in files.
+- Lints are configured in the manifest (`[lints]`), not with `#![...]` attributes scattered in files. The one exception
+  is at the top of `crates/httpkit/src/lib.rs`: the lints against panicking constructs are denied there for the library
+  outside tests, which the manifest table, covering every target, cannot say.
+- Library code does not index, slice, add without saying what happens on overflow, `unwrap`, `assert!` or call `drain`,
+  `copy_from_slice` or `split_at`; `src/octets.rs` has the slice operations that cannot panic (`tests/lint.rs`).

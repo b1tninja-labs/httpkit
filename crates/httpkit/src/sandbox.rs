@@ -196,7 +196,7 @@ fn is_reserved_device(segment: &str) -> bool {
     }
     for prefix in ["COM", "LPT"] {
         if let Some(rest) = up.strip_prefix(prefix) {
-            if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+            if matches!(rest.as_bytes(), [digit] if digit.is_ascii_digit()) {
                 return true;
             }
         }
@@ -206,9 +206,9 @@ fn is_reserved_device(segment: &str) -> bool {
 
 fn hex(b: u8) -> Option<u8> {
     match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'0'..=b'9' => Some(b.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(b.wrapping_sub(b'a' - 10)),
+        b'A'..=b'F' => Some(b.wrapping_sub(b'A' - 10)),
         _ => None,
     }
 }
@@ -217,15 +217,14 @@ fn decode_segment(raw: &str, windows: bool) -> Result<String, PathError> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut pos = 0;
-    while pos < bytes.len() {
-        let byte = bytes[pos];
+    while let Some(&byte) = bytes.get(pos) {
         let value = if byte == b'%' {
-            let hi = bytes.get(pos + 1).copied().and_then(hex);
-            let lo = bytes.get(pos + 2).copied().and_then(hex);
+            let hi = bytes.get(pos.saturating_add(1)).copied().and_then(hex);
+            let lo = bytes.get(pos.saturating_add(2)).copied().and_then(hex);
             let (Some(hi), Some(lo)) = (hi, lo) else {
                 return Err(PathError::BadEscape);
             };
-            pos += 3;
+            pos = pos.saturating_add(3);
             let value = (hi << 4) | lo;
             match value {
                 0x00 => return Err(PathError::Nul),
@@ -235,7 +234,7 @@ fn decode_segment(raw: &str, windows: bool) -> Result<String, PathError> {
                 _ => value,
             }
         } else {
-            pos += 1;
+            pos = pos.saturating_add(1);
             byte
         };
         match value {

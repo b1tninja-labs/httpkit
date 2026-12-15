@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
+use crate::octets;
 use crate::sandbox::SafePath;
 
 /// What a provider knows about a file: its length and, optionally, the validators that conditional
@@ -141,8 +142,6 @@ impl FileProvider for MemoryFiles {
         let Some(rest) = data.get(off..) else {
             return Ok(0);
         };
-        let n = rest.len().min(buf.len());
-        buf[..n].copy_from_slice(&rest[..n]);
-        Ok(n)
+        Ok(octets::copy(buf, rest))
     }
 }

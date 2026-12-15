@@ -121,13 +121,13 @@ pub(crate) fn list_members(value: &str) -> Vec<&str> {
             b'\\' if quoted => escaped = true,
             b'"' => quoted = !quoted,
             b',' if !quoted => {
-                out.push(&value[start..at]);
-                start = at + 1;
+                out.push(value.get(start..at).unwrap_or_default());
+                start = at.saturating_add(1);
             }
             _ => {}
         }
     }
-    out.push(&value[start..]);
+    out.push(value.get(start..).unwrap_or_default());
     out.into_iter()
         .map(|m| m.trim_matches([' ', '\t']))
         .filter(|m| !m.is_empty())
@@ -141,13 +141,13 @@ pub(crate) fn is_transfer_coding(member: &str) -> bool {
             .bytes()
             .position(|b| !(b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)))
             .unwrap_or(s.len());
-        (end > 0).then(|| &s[end..])
+        s.get(end..).filter(|_| end > 0)
     }
     fn quoted(s: &str) -> Option<&str> {
         let mut bytes = s.strip_prefix('"')?.bytes().enumerate();
         while let Some((at, b)) = bytes.next() {
             match b {
-                b'"' => return Some(&s[at + 2..]),
+                b'"' => return s.get(at.saturating_add(2)..),
                 b'\\' => {
                     bytes.next()?;
                 }

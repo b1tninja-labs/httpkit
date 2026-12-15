@@ -67,7 +67,7 @@ pub fn encode_chunk(data: &[u8], out: &mut Vec<u8>) -> usize {
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(data);
     out.extend_from_slice(b"\r\n");
-    out.len() - before
+    out.len().saturating_sub(before)
 }
 
 /// Appends the `last-chunk` and the empty line that ends a body with no trailer section:

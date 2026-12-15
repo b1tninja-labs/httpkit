@@ -11,6 +11,8 @@
 
 use core::fmt;
 
+use crate::octets;
+
 /// The length of an IMF-fixdate: RFC 9110 section 5.6.7 paragraph 11 (`day-name "," SP date1 SP
 /// time-of-day SP GMT`, every part fixed width).
 pub const HTTP_DATE_LEN: usize = 29;
@@ -48,6 +50,12 @@ const MONTH_NAMES: [&[u8; 3]; 12] = [
 ];
 
 /// Days since 1970-01-01 to (year, month 1..=12, day 1..=31), proleptic Gregorian.
+///
+/// **Invariant:** `days` is at most a few weeks past `MAX_HTTP_DATE_SECS / 86_400` (under three
+/// million), so no step overflows or goes below zero. `format_http_date` refuses a later instant,
+/// and `parse_http_date` passes the count for a four-digit year. The test
+/// `civil_from_days_past_its_range_overflows` breaks it.
+#[allow(clippy::arithmetic_side_effects)]
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468; // shift the epoch to 0000-03-01
     let era = z / 146_097;
@@ -62,6 +70,12 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 }
 
 /// (year, month 1..=12, day 1..=31) to days since 1970-01-01. No range check on `d`.
+///
+/// **Invariant:** `y` is 0 to 9999, `m` is 1 to 12 and `d` 1 to 31, so every intermediate is below
+/// four million. The one caller outside tests, `parse_http_date`, reads `y` from four digits, `m`
+/// from the table of months and checks `d`. The test `days_from_civil_past_its_range_overflows`
+/// breaks it.
+#[allow(clippy::arithmetic_side_effects)]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = y.div_euclid(400);
@@ -72,9 +86,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn put2(out: &mut [u8], v: u64) {
-    out[0] = b'0' + u8::try_from(v / 10).unwrap_or(0);
-    out[1] = b'0' + u8::try_from(v % 10).unwrap_or(0);
+/// The two decimal digits of a value below 100.
+fn two_digits(v: u64) -> [u8; 2] {
+    let digit = |d: u64| b'0'.saturating_add(u8::try_from(d).unwrap_or(0));
+    [digit(v / 10), digit(v % 10)]
 }
 
 /// Formats `unix_secs` (seconds since 1970-01-01T00:00:00Z) as an IMF-fixdate.
@@ -91,21 +106,23 @@ pub fn format_http_date(unix_secs: u64) -> Result<[u8; HTTP_DATE_LEN], DateError
     let rem = unix_secs % 86_400;
     let (y, m, d) = civil_from_days(days);
     // 1970-01-01 was a Thursday; with Sunday = 0 that is index 4.
-    let wd = usize::try_from((days + 4) % 7).unwrap_or(0);
+    let wd = usize::try_from(days.saturating_add(4) % 7).unwrap_or(0);
     let mut o = [b' '; HTTP_DATE_LEN];
-    o[0..3].copy_from_slice(DAY_NAMES[wd]);
+    let mi = usize::try_from(m.saturating_sub(1)).unwrap_or(0);
+    // Both indices are in range: a remainder of 7, and a month.
+    let name = |table: &[&'static [u8; 3]], at: usize| table.get(at).copied().unwrap_or(b"???");
+    octets::copy(&mut o[0..3], name(&DAY_NAMES, wd));
     o[3] = b',';
-    put2(&mut o[5..7], d);
-    let mi = usize::try_from(m - 1).unwrap_or(0);
-    o[8..11].copy_from_slice(MONTH_NAMES[mi]);
-    put2(&mut o[12..14], y / 100);
-    put2(&mut o[14..16], y % 100);
-    put2(&mut o[17..19], rem / 3600);
+    octets::copy(&mut o[5..7], &two_digits(d));
+    octets::copy(&mut o[8..11], name(&MONTH_NAMES, mi));
+    octets::copy(&mut o[12..14], &two_digits(y / 100));
+    octets::copy(&mut o[14..16], &two_digits(y % 100));
+    octets::copy(&mut o[17..19], &two_digits(rem / 3600));
     o[19] = b':';
-    put2(&mut o[20..22], rem % 3600 / 60);
+    octets::copy(&mut o[20..22], &two_digits(rem % 3600 / 60));
     o[22] = b':';
-    put2(&mut o[23..25], rem % 60);
-    o[26..29].copy_from_slice(b"GMT");
+    octets::copy(&mut o[23..25], &two_digits(rem % 60));
+    octets::copy(&mut o[26..29], b"GMT");
     Ok(o)
 }
 
@@ -125,7 +142,9 @@ fn digits(b: &[u8]) -> Option<i64> {
         if !c.is_ascii_digit() {
             return None;
         }
-        v = v * 10 + i64::from(c - b'0');
+        v = v
+            .saturating_mul(10)
+            .saturating_add(i64::from(c.wrapping_sub(b'0')));
     }
     Some(v)
 }
@@ -146,9 +165,10 @@ fn digits(b: &[u8]) -> Option<i64> {
 /// [`DateError::Malformed`] for anything that is not such a value; [`DateError::OutOfRange`] for a
 /// well-formed value before 1970-01-01T00:00:00Z.
 pub fn parse_http_date(text: &[u8]) -> Result<u64, DateError> {
-    let b = text;
-    if b.len() != HTTP_DATE_LEN
-        || b[3] != b','
+    let Ok(b) = <&[u8; HTTP_DATE_LEN]>::try_from(text) else {
+        return Err(DateError::Malformed);
+    };
+    if b[3] != b','
         || b[4] != b' '
         || b[7] != b' '
         || b[11] != b' '
@@ -163,13 +183,15 @@ pub fn parse_http_date(text: &[u8]) -> Result<u64, DateError> {
     let name = |tbl: &[&[u8; 3]], s: &[u8]| tbl.iter().position(|n| n.as_slice() == s);
     let wd = name(&DAY_NAMES, &b[0..3]).ok_or(DateError::Malformed)?;
     let mon = name(&MONTH_NAMES, &b[8..11]).ok_or(DateError::Malformed)?;
-    let num = |r: core::ops::Range<usize>| digits(&b[r]).ok_or(DateError::Malformed);
+    let num = |r: core::ops::Range<usize>| b.get(r).and_then(digits).ok_or(DateError::Malformed);
     let (day, year) = (num(5..7)?, num(12..16)?);
     let (hh, mm, ss) = (num(17..19)?, num(20..22)?, num(23..25)?);
     if hh > 23 || mm > 59 || ss > 59 {
         return Err(DateError::Malformed);
     }
-    let mon = i64::try_from(mon).map_err(|_| DateError::Malformed)? + 1;
+    let mon = i64::try_from(mon)
+        .map_err(|_| DateError::Malformed)?
+        .saturating_add(1);
     if !(1..=31).contains(&day) {
         return Err(DateError::Malformed);
     }
@@ -183,16 +205,35 @@ pub fn parse_http_date(text: &[u8]) -> Result<u64, DateError> {
     if back != (Ok(year), Ok(mon), Ok(day)) {
         return Err(DateError::Malformed);
     }
-    if usize::try_from((days + 4) % 7).ok() != Some(wd) {
+    if usize::try_from(days.saturating_add(4) % 7).ok() != Some(wd) {
         return Err(DateError::Malformed);
     }
-    let h = u64::try_from(hh * 3600 + mm * 60 + ss).map_err(|_| DateError::Malformed)?;
-    Ok(days * 86_400 + h)
+    let of_day = hh
+        .saturating_mul(3600)
+        .saturating_add(mm.saturating_mul(60))
+        .saturating_add(ss);
+    let h = u64::try_from(of_day).map_err(|_| DateError::Malformed)?;
+    Ok(days.saturating_mul(86_400).saturating_add(h))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Overflow is a panic only where overflow checks are on, as they are with debug assertions.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "overflow")]
+    fn civil_from_days_past_its_range_overflows() {
+        civil_from_days(u64::MAX);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "overflow")]
+    fn days_from_civil_past_its_range_overflows() {
+        days_from_civil(i64::MAX, 3, 1);
+    }
 
     #[test]
     fn civil_round_trip_over_every_day() {

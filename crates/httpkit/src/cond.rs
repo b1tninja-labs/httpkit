@@ -34,6 +34,7 @@
 //! 2026-12-13).
 
 use crate::date::{DateError, format_http_date, parse_http_date};
+use crate::octets;
 
 /// What the request method does with the selected representation, which is all that section 13
 /// asks about a method. [`crate::Method`] converts into it.
@@ -93,7 +94,7 @@ fn take_tag(text: &str) -> Option<(EntityTag<'_>, &str)> {
     };
     let rest = rest.strip_prefix('"')?;
     let end = rest.bytes().position(|b| !is_etagc(b))?;
-    let (opaque, tail) = rest.split_at(end);
+    let (opaque, tail) = rest.split_at_checked(end)?;
     let tail = tail.strip_prefix('"')?;
     Some((EntityTag { weak, opaque }, tail))
 }
@@ -255,7 +256,8 @@ fn imf_date(text: &[u8]) -> Option<DateValue> {
         Err(DateError::OutOfRange) => {
             let year = decimal(text.get(12..16)?)?;
             let mut later = text.to_vec();
-            later[12..16].copy_from_slice(format!("{:04}", year + 2000).as_bytes());
+            let shifted = format!("{:04}", year.saturating_add(2000));
+            octets::copy(later.get_mut(12..16)?, shifted.as_bytes());
             parse_http_date(&later).ok()?;
             Some(DateValue::BeforeEpoch)
         }
@@ -264,7 +266,10 @@ fn imf_date(text: &[u8]) -> Option<DateValue> {
 
 fn decimal(digits: &[u8]) -> Option<u64> {
     digits.iter().try_fold(0u64, |v, b| {
-        b.is_ascii_digit().then(|| v * 10 + u64::from(b - b'0'))
+        b.is_ascii_digit().then(|| {
+            v.saturating_mul(10)
+                .saturating_add(u64::from(b.wrapping_sub(b'0')))
+        })
     })
 }
 
@@ -298,19 +303,21 @@ fn assemble(
 /// a year. With no clock, `70` to `99` are read as 19xx and `00` to `69` as 20xx.
 fn full_year(short: u64, month_day_time: (&[u8], [u8; 2], &[u8]), now: Option<u64>) -> u64 {
     let Some(now) = now.and_then(|t| format_http_date(t).ok()) else {
-        return if short >= 70 { 1900 } else { 2000 } + short;
+        return short.saturating_add(if short >= 70 { 1900 } else { 2000 });
     };
     let this_year = decimal(&now[12..16]).unwrap_or(1970);
-    let mut year = this_year - this_year % 100 + short;
-    if year > this_year + 50 {
-        year -= 100;
-    } else if year + 50 <= this_year {
-        year += 100;
+    let century = this_year.saturating_sub(this_year % 100);
+    let mut year = century.saturating_add(short);
+    let ahead = this_year.saturating_add(50);
+    if year > ahead {
+        year = year.saturating_sub(100);
+    } else if year.saturating_add(50) <= this_year {
+        year = year.saturating_add(100);
     }
     let (month, day, time) = month_day_time;
     let now_in_year = (month_number(&now[8..11]), [now[5], now[6]], &now[17..25]);
-    if year == this_year + 50 && (month_number(month), day, time) > now_in_year {
-        year -= 100;
+    if year == ahead && (month_number(month), day, time) > now_in_year {
+        year = year.saturating_sub(100);
     }
     year
 }
@@ -320,7 +327,7 @@ fn month_number(name: &[u8]) -> usize {
     b"JanFebMarAprMayJunJulAugSepOctNovDec"
         .chunks(3)
         .position(|m| m == name)
-        .map_or(0, |i| i + 1)
+        .map_or(0, |i| i.saturating_add(1))
 }
 
 /// `rfc850-date` (RFC 9110 section 5.6.7 paragraph 14), such as `Sunday, 06-Nov-94 08:49:37 GMT`.
@@ -335,11 +342,11 @@ fn rfc850_date(text: &[u8], now: Option<u64>) -> Option<DateValue> {
         "Sunday",
     ];
     let comma = text.iter().position(|&b| b == b',')?;
-    let (name, rest) = text.split_at(comma);
+    let (name, rest) = text.split_at_checked(comma)?;
     DAYS.iter().find(|d| d.as_bytes() == name)?;
     // ", 06-Nov-94 08:49:37 GMT"
-    if rest.len() != 24
-        || &rest[..2] != b", "
+    let rest: &[u8; 24] = rest.try_into().ok()?;
+    if &rest[..2] != b", "
         || rest[4] != b'-'
         || rest[8] != b'-'
         || rest[11] != b' '
@@ -351,17 +358,13 @@ fn rfc850_date(text: &[u8], now: Option<u64>) -> Option<DateValue> {
     let month = &rest[5..8];
     let time = &rest[12..20];
     let year = full_year(decimal(&rest[9..11])?, (month, day, time), now);
-    assemble(&name[..3], day, month, year, time)
+    assemble(name.get(..3)?, day, month, year, time)
 }
 
 /// `asctime-date` (RFC 9110 section 5.6.7 paragraph 15), such as `Sun Nov  6 08:49:37 1994`.
 fn asctime_date(text: &[u8]) -> Option<DateValue> {
-    if text.len() != 24
-        || text[3] != b' '
-        || text[7] != b' '
-        || text[10] != b' '
-        || text[19] != b' '
-    {
+    let text: &[u8; 24] = text.try_into().ok()?;
+    if text[3] != b' ' || text[7] != b' ' || text[10] != b' ' || text[19] != b' ' {
         return None;
     }
     // `date3` pads a one-digit day with a space; IMF-fixdate pads it with a zero.

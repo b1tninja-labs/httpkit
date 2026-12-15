@@ -33,7 +33,9 @@ fn digits(s: &str) -> Option<u64> {
     }
     let mut v: u64 = 0;
     for b in s.bytes() {
-        v = v.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+        v = v
+            .saturating_mul(10)
+            .saturating_add(u64::from(b.wrapping_sub(b'0')));
     }
     Some(v)
 }
@@ -75,7 +77,7 @@ pub fn evaluate_range(header: Option<&str>, len: u64) -> RangeOutcome {
             Some(0) => RangeOutcome::Unsatisfiable,
             Some(n) => RangeOutcome::Partial {
                 start: len.saturating_sub(n),
-                end: len - 1,
+                end: len.saturating_sub(1),
             },
         };
     }
@@ -100,6 +102,6 @@ pub fn evaluate_range(header: Option<&str>, len: u64) -> RangeOutcome {
     }
     RangeOutcome::Partial {
         start: first,
-        end: last.map_or(len - 1, |l| l.min(len - 1)),
+        end: last.map_or(len.saturating_sub(1), |l| l.min(len.saturating_sub(1))),
     }
 }

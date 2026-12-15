@@ -128,7 +128,7 @@ pub(crate) fn rate_deadline(
     }
     since
         .checked_add(grace)?
-        .checked_add(Duration::from_secs(bytes) / rate)
+        .checked_add(Duration::from_secs(bytes).checked_div(rate)?)
 }
 
 /// The limit in time on waiting for `kind` since `since`, with `bytes` of a head or of content

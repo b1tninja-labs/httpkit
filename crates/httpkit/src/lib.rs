@@ -12,6 +12,25 @@
 //! [`conn`] is the general connection: any method, streamed request content, and a response the
 //! program writes.
 
+// `hostile.panic`: what the library runs on a peer's bytes must not be able to panic, so the
+// constructs that can are denied outside tests. This is here and not in the manifest's lint table
+// because that table also covers the test targets. `tests/lint.rs` holds this list in place and
+// scans for the panicking calls that clippy has no lint for.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::string_slice,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
+
 pub mod body;
 pub mod chunked;
 pub mod chunked_out;
@@ -20,6 +39,7 @@ pub mod cond;
 pub mod conn;
 pub mod date;
 pub mod lifecycle;
+mod octets;
 pub mod provider;
 pub mod range;
 pub mod request;

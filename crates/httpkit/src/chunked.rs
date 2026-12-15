@@ -25,6 +25,8 @@
 
 use core::fmt;
 
+use crate::octets;
+
 /// Limits applied while decoding. Exceeding one is an error, never a truncation.
 ///
 /// RFC 9112 section 7.1.1 paragraph 4 and RFC 9110 section 17.5 paragraph 4 ("chunk lengths")
@@ -229,9 +231,9 @@ pub struct ChunkedDecoder {
 
 const fn hex_value(b: u8) -> Option<u8> {
     match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'0'..=b'9' => Some(b.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(b.wrapping_sub(b'a' - 10)),
+        b'A'..=b'F' => Some(b.wrapping_sub(b'A' - 10)),
         _ => None,
     }
 }
@@ -319,13 +321,13 @@ impl ChunkedDecoder {
         let mut i = 0;
         while i < input.len() && self.state != State::Done {
             if let State::Data(left) = self.state {
-                let avail = input.len() - i;
-                let take = usize::try_from(left).map_or(avail, |l| l.min(avail));
-                sink(&input[i..i + take]);
-                i += take;
+                let rest = octets::after(input, i);
+                let take = usize::try_from(left).map_or(rest.len(), |l| l.min(rest.len()));
+                sink(octets::upto(rest, take));
+                i = i.saturating_add(take);
                 let took = u64::try_from(take).unwrap_or(u64::MAX);
-                self.decoded += took;
-                let left = left - took;
+                self.decoded = self.decoded.saturating_add(took);
+                let left = left.saturating_sub(took);
                 self.state = if left == 0 {
                     State::DataCr
                 } else {
@@ -333,8 +335,10 @@ impl ChunkedDecoder {
                 };
                 continue;
             }
-            let b = input[i];
-            i += 1;
+            let Some(&b) = input.get(i) else {
+                break;
+            };
+            i = i.saturating_add(1);
             if let Err(e) = self.step(b) {
                 self.failed = Some(e);
                 return Err(e);
@@ -391,7 +395,7 @@ impl ChunkedDecoder {
     }
 
     fn count_ext(&mut self) -> Result<(), ChunkedError> {
-        self.ext_total += 1;
+        self.ext_total = self.ext_total.saturating_add(1);
         if self.ext_total > self.limits.max_chunk_ext_total {
             return Err(ChunkedError::ExtensionsTooLarge);
         }
@@ -401,7 +405,7 @@ impl ChunkedDecoder {
     /// Consumes one framing octet (never chunk data).
     fn step(&mut self, b: u8) -> Result<(), ChunkedError> {
         use ChunkedError as E;
-        self.overhead += 1;
+        self.overhead = self.overhead.saturating_add(1);
         if self.overhead > self.limits.max_chunk_overhead {
             return Err(E::OverheadExceeded);
         }
@@ -419,7 +423,7 @@ impl ChunkedDecoder {
                 | State::ExtQuotedPair
         );
         if in_size_line && b != b'\r' {
-            self.line_len += 1;
+            self.line_len = self.line_len.saturating_add(1);
             if self.line_len > self.limits.max_size_line {
                 return Err(E::SizeLineTooLong);
             }
@@ -434,7 +438,7 @@ impl ChunkedDecoder {
             _ => false,
         };
         if in_trailer {
-            self.trailer_total += 1;
+            self.trailer_total = self.trailer_total.saturating_add(1);
             if self.trailer_total > self.limits.max_trailer_total {
                 return Err(E::TrailerTooLarge);
             }
@@ -591,7 +595,7 @@ impl ChunkedDecoder {
                 if b == b'\r' {
                     self.state = State::FinalLf;
                 } else if is_tchar(b) {
-                    self.trailer_count += 1;
+                    self.trailer_count = self.trailer_count.saturating_add(1);
                     if self.trailer_count > self.limits.max_trailer_fields {
                         return Err(E::TrailerTooManyFields);
                     }
@@ -674,10 +678,10 @@ impl ChunkedDecoder {
             return Ok(());
         }
         // `declared <= max_body` always holds, so the subtraction cannot underflow.
-        if size > self.limits.max_body - self.declared {
+        if size > self.limits.max_body.saturating_sub(self.declared) {
             return Err(ChunkedError::BodyTooLarge);
         }
-        self.declared += size;
+        self.declared = self.declared.saturating_add(size);
         self.state = State::Data(size);
         Ok(())
     }

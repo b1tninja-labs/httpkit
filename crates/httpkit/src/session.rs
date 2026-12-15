@@ -29,6 +29,7 @@ use crate::chunked_out::{self, encode_chunk, encode_last_chunk, framing_for_unkn
 use crate::cond::{CondOutcome, EntityTag, Validators, evaluate_preconditions};
 use crate::date::format_http_date;
 use crate::lifecycle::{CloseReason, CloseStage, Deadline, DeadlineKind, Timeouts, deadline};
+use crate::octets;
 use crate::provider::FileProvider;
 use crate::range::{RangeOutcome, evaluate_range};
 use crate::request::{
@@ -374,7 +375,7 @@ impl<P: FileProvider> Session<P> {
         if !self.received && !data.is_empty() {
             self.received = true;
             // RFC 9112 section 9.7 paragraph 2: a TLS client speaks first, with a ClientHello.
-            if data[0] == TLS_HANDSHAKE {
+            if data.first() == Some(&TLS_HANDSHAKE) {
                 self.reason = Some(CloseReason::TlsOnPlainPort);
                 self.abort();
                 return data.len();
@@ -387,7 +388,7 @@ impl<P: FileProvider> Session<P> {
         };
         let room = cap.saturating_sub(self.inbuf.len());
         let take = room.min(data.len());
-        self.inbuf.extend_from_slice(&data[..take]);
+        self.inbuf.extend_from_slice(octets::upto(data, take));
         self.advance();
         self.settle();
         take
@@ -414,16 +415,16 @@ impl<P: FileProvider> Session<P> {
             BodyPolicy::Refuse => parse_head,
             BodyPolicy::Drain(_) => parse_unframed,
         };
-        let options = options_as_get(&self.inbuf[..end]);
+        let options = options_as_get(octets::upto(&self.inbuf, end));
         self.options = options.is_some();
         let parsed = match &options {
             // The head limit is on what arrived, which is longer than the rewritten copy.
             Some(_) if end > self.cfg.limits.max_head => Err(ParseError::HeadTooLarge),
             Some(head) => parse(head, &self.cfg.limits),
-            None => parse(&self.inbuf[..end], &self.cfg.limits),
+            None => parse(octets::upto(&self.inbuf, end), &self.cfg.limits),
         };
         let head_only = self.inbuf.starts_with(b"HEAD ");
-        self.inbuf.drain(..end);
+        octets::consume(&mut self.inbuf, end);
         self.skipped_blank = false;
         match parsed {
             Ok(req) => match self.body_policy {
@@ -503,7 +504,7 @@ impl<P: FileProvider> Session<P> {
                 let n = usize::try_from(*left)
                     .unwrap_or(usize::MAX)
                     .min(self.inbuf.len());
-                *left -= n as u64;
+                *left = left.saturating_sub(n as u64);
                 Ok((n, *left == 0))
             }
             Content::Chunked(decoder) => decoder
@@ -513,7 +514,7 @@ impl<P: FileProvider> Session<P> {
         match step {
             Ok((n, done)) => {
                 self.body_received = self.body_received.saturating_add(n as u64);
-                self.inbuf.drain(..n);
+                octets::consume(&mut self.inbuf, n);
                 if done {
                     self.respond(&incoming.req);
                 } else {
@@ -753,7 +754,8 @@ impl<P: FileProvider> Session<P> {
                 self.queue(Status::Ok, &h, close, body);
             }
             RangeOutcome::Partial { start, end } => {
-                let n = end - start + 1;
+                // `start <= end < len` (see `evaluate_range`).
+                let n = end.saturating_sub(start).saturating_add(1);
                 let mut h = vec![
                     ("Content-Length", n.to_string()),
                     ("Accept-Ranges", "bytes".to_owned()),
@@ -799,21 +801,23 @@ impl<P: FileProvider> Session<P> {
         let mut n = 0;
         while n < buf.len() && !self.closed {
             if self.head_pos < self.head.len() {
-                let take = (self.head.len() - self.head_pos).min(buf.len() - n);
-                buf[n..n + take].copy_from_slice(&self.head[self.head_pos..self.head_pos + take]);
-                self.head_pos += take;
-                n += take;
+                let take = octets::copy(
+                    buf.get_mut(n..).unwrap_or_default(),
+                    octets::after(&self.head, self.head_pos),
+                );
+                self.head_pos = self.head_pos.saturating_add(take);
+                n = n.saturating_add(take);
             } else if let Some(body) = self.body.as_mut() {
+                let free = buf.get_mut(n..).unwrap_or_default();
                 let room = match &mut body.end {
                     End::After(left) => {
-                        let want = usize::try_from(*left)
-                            .unwrap_or(usize::MAX)
-                            .min(buf.len() - n);
-                        &mut buf[n..n + want]
+                        let want = usize::try_from(*left).unwrap_or(usize::MAX).min(free.len());
+                        free.get_mut(..want).unwrap_or_default()
                     }
                     End::Chunked(data) => &mut data[..],
-                    End::Close => &mut buf[n..],
+                    End::Close => free,
                 };
+                let asked = room.len();
                 let got = match self.provider.read_at(&body.path, body.offset, room) {
                     Ok(g) => g,
                     Err(e) => {
@@ -821,15 +825,20 @@ impl<P: FileProvider> Session<P> {
                         return Err(e);
                     }
                 };
-                body.offset += got as u64;
+                // A provider that claims more than it was asked for is broken.
+                if got > asked {
+                    self.abort();
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                }
+                body.offset = body.offset.saturating_add(got as u64);
                 match &mut body.end {
                     End::After(left) => {
                         if got == 0 {
                             self.abort();
                             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
                         }
-                        *left -= got as u64;
-                        n += got;
+                        *left = left.saturating_sub(got as u64);
+                        n = n.saturating_add(got);
                         if *left == 0 {
                             self.body = None;
                         }
@@ -842,11 +851,11 @@ impl<P: FileProvider> Session<P> {
                             encode_last_chunk(&mut self.head);
                             self.body = None;
                         } else {
-                            encode_chunk(&data[..got], &mut self.head);
+                            encode_chunk(octets::upto(data, got), &mut self.head);
                         }
                     }
                     End::Close => {
-                        n += got;
+                        n = n.saturating_add(got);
                         if got == 0 {
                             self.body = None;
                         }

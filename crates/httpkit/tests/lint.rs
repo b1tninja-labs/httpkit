@@ -1,6 +1,10 @@
 //! `hostile.noio`: the crate's sources name no socket, file, clock, thread, environment or
 //! process API and no `unsafe`. The sources are lexed first, so comments, doc text and string
 //! literals cannot cause a match, and `use std::{io, fs}` cannot hide one.
+//!
+//! `hostile.panic`: clippy denies the panicking constructs it has lints for, by the list at the top
+//! of `src/lib.rs`. These tests hold that list and every exception to it in place, and refuse the
+//! panicking macros and slice methods that clippy has no lint for.
 #![allow(missing_docs)]
 
 mod hostile_shared_lex;
@@ -201,4 +205,189 @@ fn the_scanner_ignores_comments_strings_and_look_alikes() {
         violations("session.rs", "use std::collections::HashSet;"),
         ["HashSet"]
     );
+}
+
+/// The lints `src/lib.rs` must deny outside tests.
+const PANIC_LINTS: &[&str] = &[
+    "arithmetic_side_effects",
+    "expect_used",
+    "indexing_slicing",
+    "panic",
+    "string_slice",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "unwrap_used",
+];
+
+/// Every place a source file may allow one of them: the calendar arithmetic of `date.rs`, whose
+/// invariants its comments name and its unit tests break.
+const ALLOWED: &[(&str, &str)] = &[
+    ("date.rs", "arithmetic_side_effects"),
+    ("date.rs", "arithmetic_side_effects"),
+];
+
+/// Macros and methods that can panic and that clippy, as configured, lets through.
+const PANICKING: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "clone_from_slice",
+    "copy_from_slice",
+    "drain",
+    "insert",
+    "remove",
+    "split_at",
+    "split_at_mut",
+    "split_off",
+    "swap_remove",
+    "step_by",
+    "extend_from_within",
+    "rotate_left",
+    "rotate_right",
+    "borrow_mut",
+];
+
+/// Where one of [`PANICKING`] is used and cannot panic: `octets` bounds what it gives `drain` and
+/// `copy_from_slice`, and the `insert` of `provider.rs` is a map's.
+const PANICKING_ALLOWED: &[(&str, &str)] = &[
+    ("octets.rs", "copy_from_slice"),
+    ("octets.rs", "drain"),
+    ("provider.rs", "insert"),
+];
+
+/// The tokens of a source file without its `#[cfg(test)]` modules.
+fn library_tokens(source: &str) -> Vec<Token> {
+    let tokens = lex(source);
+    let gate = lex("#[cfg(test)]");
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        if tokens[at..].starts_with(&gate) {
+            let open = (at..tokens.len())
+                .find(|&i| punct(tokens.get(i), "{"))
+                .expect("a gated module");
+            let mut depth = 0;
+            at = open;
+            loop {
+                if punct(tokens.get(at), "{") {
+                    depth += 1;
+                } else if punct(tokens.get(at), "}") {
+                    depth -= 1;
+                }
+                at += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else {
+            out.push(tokens[at].clone());
+            at += 1;
+        }
+    }
+    out
+}
+
+/// The panic lints a file names, and the panicking words in it.
+fn panic_words(source: &str) -> (Vec<String>, Vec<String>) {
+    let tokens = library_tokens(source);
+    let (mut lints, mut words) = (Vec::new(), Vec::new());
+    for (at, token) in tokens.iter().enumerate() {
+        let Token::Ident(word) = token else { continue };
+        let of_clippy = at >= 2
+            && tokens[at - 2] == Token::Ident("clippy".to_owned())
+            && punct(tokens.get(at - 1), "::");
+        if of_clippy {
+            // A group is as good as the lint.
+            let group = ["all", "pedantic", "restriction"].contains(&word.as_str());
+            if PANIC_LINTS.contains(&word.as_str()) || group {
+                lints.push(word.clone());
+            }
+        } else if PANICKING.contains(&word.as_str()) {
+            // A macro is followed by `!`, a method called; a field of the same name is neither.
+            let macro_use = punct(tokens.get(at + 1), "!");
+            let call = punct(tokens.get(at + 1), "(")
+                && at >= 1
+                && (punct(tokens.get(at - 1), ".") || punct(tokens.get(at - 1), "::"));
+            if macro_use || call {
+                words.push(word.clone());
+            }
+        }
+    }
+    (lints, words)
+}
+
+#[test]
+fn hostile_panic_the_lints_are_denied_and_no_other_exception_exists() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = std::fs::read_to_string(src.join("lib.rs")).expect("lib.rs");
+    let attribute = format!(
+        "#![cfg_attr(not(test), deny({}))]",
+        PANIC_LINTS
+            .iter()
+            .map(|l| format!("clippy::{l}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    // rustfmt leaves no comma after the last one inside `deny`, but puts one in the source.
+    let mut found = lex(&root);
+    let commas: Vec<usize> = (0..found.len().saturating_sub(1))
+        .filter(|&i| punct(found.get(i), ",") && punct(found.get(i + 1), ")"))
+        .collect();
+    for i in commas.into_iter().rev() {
+        found.remove(i);
+    }
+    let wanted = lex(&attribute);
+    assert!(
+        found.windows(wanted.len()).any(|w| w == wanted),
+        "src/lib.rs no longer denies: {attribute}"
+    );
+
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    let mut allowed = Vec::new();
+    for path in &files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "lib.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).expect("source is UTF-8");
+        allowed.extend(panic_words(&text).0.into_iter().map(|l| (name.clone(), l)));
+    }
+    let wanted: Vec<(String, String)> = ALLOWED
+        .iter()
+        .map(|&(f, l)| (f.to_owned(), l.to_owned()))
+        .collect();
+    assert_eq!(allowed, wanted);
+}
+
+#[test]
+fn hostile_panic_the_sources_use_no_panicking_macro_or_slice_method() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    let mut bad = Vec::new();
+    for path in &files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(path).expect("source is UTF-8");
+        for word in panic_words(&text).1 {
+            if !PANICKING_ALLOWED.contains(&(name.as_str(), word.as_str())) {
+                bad.push(format!("{name}: {word}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "can panic: {bad:#?}");
+}
+
+#[test]
+fn hostile_panic_the_scanner_skips_tests_and_comments_only() {
+    let code = "// assert!(x)\nfn f(v: &mut Vec<u8>) { v.drain(..9); assert!(true); let _ = t.drain; }\n\
+                #[cfg(test)]\nmod tests { fn g() { assert_eq!(1, 1); } }\n\
+                #[allow(clippy::indexing_slicing)]\nfn h() { let _ = \"split_at\"; }";
+    let (lints, words) = panic_words(code);
+    assert_eq!(lints, ["indexing_slicing"]);
+    assert_eq!(words, ["drain", "assert"]);
 }
