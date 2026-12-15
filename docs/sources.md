@@ -100,3 +100,10 @@ anything UEFI-specific is `pxekit-http`'s (`docs/migration.md`).
   (D9 in `ROADMAP.md`).
 - `tlskit` exists as a sibling (`D:\code\tlskit`; created 2026-12-04 per the portfolio). httpkit does not depend on it and
   was not checked against its code: the seam is described in `PLAN.md`.
+
+## Read for the enrollment study (2026-12-15)
+
+| Source | Used for | State |
+|---|---|---|
+| `D:\code\pkikit\PLAN.md` (written 2026-12-14), sections 3, 4 and 5 | what a Rust EST client or server would ask of httpkit; the points where it and the RFCs disagree | Read-only, in the working tree. Findings in [enrollment.md](enrollment.md) section 6 |
+| `D:\code\tlskit\ROADMAP.md`, rows on exporters and channel bindings | whether `tls-unique` and `tls-exporter` exist in the TLS sibling | Read only as rows marked `[ok]`; the code was not checked |
