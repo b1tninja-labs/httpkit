@@ -122,3 +122,24 @@ The other dagger rows (`msg.target.forms`, `body.stream`, `body.incomplete`, `sm
 no row relies on them: any Digest, Cookie, authentication-scheme, compression or
 WebSocket RFC (none is in scope). RFC 9112 itself cites `[Linhart]` (Linhart, Klein, Heled, Orrin, "HTTP Request
 Smuggling") for request smuggling and `[Klein]` for response splitting; neither is an RFC and neither is in a corpus here.
+
+## Enrollment over HTTP (EST), read 2026-12-15
+
+`rfc_info` and `rfc_errata` on each, for `docs/enrollment.md`. None of these is built; they are listed so that nobody cites
+the superseded text.
+
+| Document | Status | Note |
+|---|---|---|
+| RFC 7030 EST | Proposed Standard, current; **updated by RFC 8951, RFC 8996, RFC 9908**; 3 verified, 4 held, 1 rejected errata | cites obsolete RFC 2616, 2617, 5785 |
+| RFC 8951 | Proposed Standard, current; updates RFC 7030; no errata | `Content-Transfer-Encoding` deprecated: any value MUST be ignored (section 3 paragraph 2) |
+| RFC 9908 | Proposed Standard, current (2026-01); updates RFC 7030 and RFC 9148 | CSR attributes only; no HTTP change |
+| RFC 8996 (BCP 195) | current; updates RFC 7030 | TLS 1.2 replaces the TLS 1.1 floor (section 1.1 paragraph 1) |
+| RFC 7617 Basic | Proposed Standard, current; obsoletes RFC 2617; 1 reported erratum (9174) | cites obsolete RFC 7235: read RFC 9110 section 11 |
+| RFC 7616 Digest | Proposed Standard, current; obsoletes RFC 2617; 1 verified erratum (4495, editorial) | cites obsolete RFC 7235 |
+| RFC 5929 | Proposed Standard, current; updated by RFC 9266 | `tls-unique` |
+| RFC 9266 | Proposed Standard, current; updates RFC 5929 | `tls-exporter`; section 1: channel bindings for TLS 1.3 were deferred |
+| RFC 8615 | Proposed Standard, current; obsoletes RFC 5785 | `/.well-known/` |
+| RFC 8555 ACME | Proposed Standard, current; 12 verified errata | contrast only |
+
+RFC 7030 verified errata 5904 and 5926 (`Transfer-Encoding: base64`) conflict with RFC 9112 section 6.1 paragraph 11 and with
+RFC 8951; httpkit follows RFC 8951 and RFC 9112 and refuses the erratum's form.
