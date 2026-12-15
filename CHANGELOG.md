@@ -2,6 +2,15 @@
 
 ## Unreleased (0.2.0)
 
+- **Behaviour change:** a request with `Content-Type` lines of differing values is `400` and the connection closes
+  (RFC 9110 8.3); 0.1.0 served it. Identical repeats are still accepted.
+- `Request::combined_header`: the lines of a list field joined with `, ` in order (RFC 9110 5.2).
+- **Behaviour change:** `OPTIONS *` and `OPTIONS /path` are answered `200` with `Allow` and no content (was `405`);
+  `Allow` on a `405` now reads `GET, HEAD, OPTIONS`. `parse_head` is unchanged.
+- Content of unknown length: `FileInfo::unknown_length()`; chunked to HTTP/1.1, close-delimited to HTTP/1.0, `Range`
+  ignored.
+- Fix (unreleased code only): under `BodyPolicy::Drain`, a directory request with `Expect: 100-continue` was answered
+  `404` keep-alive and its content parsed as the next request.
 - `client` module: a sans-I/O HTTP/1.1 client connection (`ClientConnection`, `ClientLimits`, `RequestSpec`,
   `Response`, `ClientError`) and `exchange` over a blocking `Read + Write` stream. One request at a time, strict
   response parsing with the framing of RFC 9112 6.3, bounded sizes. Obsolete line folding in a response is replaced by
