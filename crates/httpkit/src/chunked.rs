@@ -25,6 +25,7 @@
 
 use core::fmt;
 
+use crate::message::is_tchar;
 use crate::octets;
 
 /// Limits applied while decoding. Exceeding one is an error, never a truncation.
@@ -236,15 +237,6 @@ const fn hex_value(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b.wrapping_sub(b'A' - 10)),
         _ => None,
     }
-}
-
-/// RFC 9110 section 5.6.2 paragraph 2, `tchar`.
-const fn is_tchar(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`'
-            | b'|' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z'
-    )
 }
 
 const fn is_ws(b: u8) -> bool {

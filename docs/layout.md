@@ -14,3 +14,6 @@ directory under `crates/`.
   outside tests, which the manifest table, covering every target, cannot say.
 - Library code does not index, slice, add without saying what happens on overflow, `unwrap`, `assert!` or call `drain`,
   `copy_from_slice` or `split_at`; `src/octets.rs` has the slice operations that cannot panic (`tests/lint.rs`).
+- `src/message.rs` holds the byte classes of a message that the server parser, the client and the chunked decoder share
+  (`tchar`, token, field-value text, with and without obs-text). It is private to the crate: a check of that kind is
+  written there and called, not written again in `request.rs`, `client.rs` or `chunked.rs`.

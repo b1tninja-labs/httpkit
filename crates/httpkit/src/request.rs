@@ -14,7 +14,7 @@
 use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::octets;
+use crate::{message, octets};
 
 /// Size limits applied while parsing. Exceeding one is a refusal, never a truncation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,11 +204,6 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// `tchar` of RFC 9110 section 5.6.2.
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
 /// The refusal for a request line longer than `limit` (the caller has checked that it is). If the
 /// first `limit + 1` octets hold no SP and are all `tchar`, the method itself is the long part and
 /// the answer is 501 (RFC 9112 section 3, paragraph 4: a method longer than any the server
@@ -216,15 +211,11 @@ fn is_tchar(b: u8) -> bool {
 /// Only the first `limit + 1` octets are read, so the answer cannot depend on how the line arrived.
 pub(crate) fn overlong_request_line(line: &[u8], limit: usize) -> ParseError {
     let probe = octets::upto(line, limit.saturating_add(1));
-    if probe.iter().all(|&b| is_tchar(b)) {
+    if probe.iter().all(|&b| message::is_tchar(b)) {
         ParseError::MethodNotImplemented
     } else {
         ParseError::RequestLineTooLong
     }
-}
-
-fn is_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_tchar)
 }
 
 fn is_unreserved(b: u8) -> bool {
@@ -404,7 +395,7 @@ fn parse_request_line<M>(
     if method_s.is_empty() || target_s.is_empty() || version_s.is_empty() {
         return Err(ParseError::BadRequestLine);
     }
-    if !is_token(method_s) {
+    if !message::is_token(method_s.as_bytes()) {
         return Err(ParseError::BadMethod);
     }
     let method = classify(method_s)?;
@@ -583,7 +574,7 @@ pub(crate) fn parse_parts<M>(
         .ok_or(ParseError::BareCrOrLf)?;
     if body
         .iter()
-        .any(|&b| !(b == b'\t' || b == b'\r' || b == b'\n' || (0x20..0x7f).contains(&b)))
+        .any(|&b| !(b == b'\r' || b == b'\n' || message::is_field_text_ascii(b)))
     {
         return Err(ParseError::BadByte);
     }
@@ -617,7 +608,7 @@ pub(crate) fn parse_parts<M>(
             return Err(ParseError::ObsFold);
         }
         let (name, value) = line.split_once(':').ok_or(ParseError::BadFieldLine)?;
-        if !is_token(name) {
+        if !message::is_token(name.as_bytes()) {
             return Err(ParseError::BadFieldLine);
         }
         headers.push((

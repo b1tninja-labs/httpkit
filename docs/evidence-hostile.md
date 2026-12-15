@@ -226,3 +226,21 @@ same octets:
 
 A mutant in which `conn` takes an octet after the content passes this test, which feeds one octet at a time, and fails
 the two corpus tests, which compare whole input with cut input (D1).
+
+## One module for the token and field-value checks, 2026-12-14
+
+The checks for `tchar`, token and field-value octets were written three times, in `request.rs`, `client.rs` and
+`chunked.rs` (`conn` reaches them through `request` and `chunked`; it has none of its own). They are now in
+`src/message.rs`, private to the crate, and the three call it. Nothing public changed.
+
+`tests/message_differential.rs` keeps a copy of the old checks and compares them with the public paths: `parse_head`
+(method, field name, field value), `RequestSpec::validate` (method, field name, field value), the client's response
+parser (field name, field value, reason phrase, transfer-coding name) and `ChunkedDecoder` (trailer names and the first
+and later octets of an extension name). The inputs are every octet value alone, at the front, in the middle and at the
+end of a name, runs at 63 to 1000 octets, and 1500 random strings per path from three alphabets. The test passes on the
+sources from before the move as well as after it.
+
+| Id | What was broken | Result |
+|---|---|---|
+| M1 | `message::is_tchar` stops accepting `\|` | seven of the nine tests fail (server, client and chunked) |
+| M2 | `message::is_field_text` takes `0x7E` for the limit and not `0x7F` | the client request, reason phrase and transfer-coding tests fail |
