@@ -91,3 +91,15 @@ content, could never be false; it was removed.
 | X01-X04 | when `100 Continue` is sent, and once |
 | X05-X08 | `417` and when it keeps the connection |
 | X09 | `100 Continue` sent before the program could answer |
+
+## OPTIONS with an absolute-form target and an empty path
+
+RFC 9110 section 4.2.3 paragraph 4 says an empty path is equivalent to `/` only "when not being used as the target
+of an OPTIONS request"; RFC 9112 section 3.2.4 paragraph 5 says an absolute-form `OPTIONS` with an empty path and no
+query is the server-wide request, forwarded as `OPTIONS *`. So `conn` delivers the path `*` for it, and `/` for
+`OPTIONS http://host?q` (a query is outside that paragraph) and for every other method.
+
+Broken once: before the change, `tests/conn_api.rs::conn_api_options_absolute_form_with_empty_path_is_the_server_wide_request`
+failed on its first row (`OPTIONS http://h:81`: left `("/", None)`, right `("*", None)`); it passes with
+`parse_target` told that the method is `OPTIONS`. The rows for `GET`, `HEAD`, `http://h/` and the query form hold
+the behaviour that did not change.

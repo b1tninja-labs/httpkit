@@ -34,8 +34,11 @@
 //! `CONNECT` is refused with `501` and the authority form of the target with `400`. The asterisk
 //! form is taken for `OPTIONS` alone (RFC 9112 section 3.2.4) and delivered with the path `*`,
 //! which asks about the server as a whole (RFC 9110 section 9.3.7) and names no resource; with any
-//! other method it is `400`. The path is delivered raw: see [`crate::sanitize_path`], which
-//! refuses `*`.
+//! other method it is `400`. An absolute-form `OPTIONS` target with an empty path and no query
+//! (`OPTIONS http://host`) is that same request (RFC 9112 section 3.2.4 paragraph 5) and is
+//! delivered as `*` too, because an empty path is not equivalent to `/` for `OPTIONS` (RFC 9110
+//! section 4.2.3 paragraph 4); for every other method the empty path is `/`. The path is delivered
+//! raw: see [`crate::sanitize_path`], which refuses `*`.
 //!
 //! # TLS
 //!
@@ -180,7 +183,9 @@ pub struct RequestHead {
     pub method: String,
     /// The version.
     pub version: Version,
-    /// The raw path, still percent-encoded, starting with `/`; or `*`, for `OPTIONS *` only.
+    /// The raw path, still percent-encoded, starting with `/`; or `*`, for the
+    /// server-wide `OPTIONS` only: `OPTIONS *`, and `OPTIONS http://host` with an empty path and no
+    /// query. `OPTIONS http://host?q` keeps the `/` that origin-form needs.
     pub path: String,
     /// The raw query.
     pub query: Option<String>,

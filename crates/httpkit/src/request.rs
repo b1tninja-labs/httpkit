@@ -309,8 +309,11 @@ struct Target {
     authority: Option<Authority>,
 }
 
-/// `scheme` is the one an absolute-form target may name, with its `://`.
-fn parse_target(t: &str, scheme: &str) -> Result<Target, ParseError> {
+/// `scheme` is the one an absolute-form target may name, with its `://`. `options` says the method
+/// is `OPTIONS`, for which an absolute-form target with an empty path and no query is the
+/// server-wide request, delivered as `*` (RFC 9110 section 4.2.3 paragraph 4, RFC 9112 section
+/// 3.2.4 paragraph 5).
+fn parse_target(t: &str, scheme: &str, options: bool) -> Result<Target, ParseError> {
     if t.starts_with('/') {
         return finish_target(t, None);
     }
@@ -323,6 +326,13 @@ fn parse_target(t: &str, scheme: &str) -> Result<Target, ParseError> {
     let end = after.find(['/', '?']).unwrap_or(after.len());
     let (authority, tail) = after.split_at_checked(end).unwrap_or((after, ""));
     let auth = parse_authority(authority).map_err(|_| ParseError::BadTarget)?;
+    if options && tail.is_empty() {
+        return Ok(Target {
+            path: "*".to_owned(),
+            query: None,
+            authority: Some(auth),
+        });
+    }
     // origin-form requires "/" for an empty path (RFC 9112 section 3.2.1, paragraph 3).
     let tail = if tail.starts_with('?') || tail.is_empty() {
         format!("/{tail}")
@@ -444,7 +454,7 @@ fn parse_request_line<M>(
             authority: None,
         }
     } else {
-        parse_target(target_s, scheme)?
+        parse_target(target_s, scheme, method_s == "OPTIONS")?
     };
     Ok((method, version, target))
 }

@@ -10,7 +10,9 @@
   reported as failed, never as complete; the program writes its own response (known length, chunked, or
   close-delimited to HTTP/1.0); `Expect: 100-continue` is answered when the content is asked for. The program says
   whether the transport is `Plain` or `Secure` and may attach a peer value. `CONNECT` is refused. `OPTIONS *` is
-  delivered to the program with the path `*` (RFC 9112 3.2.4); `*` with any other method is `400`.
+  delivered to the program with the path `*` (RFC 9112 3.2.4); `*` with any other method is `400`. So is
+  `OPTIONS http://host` (empty path, no query: RFC 9112 3.2.4 paragraph 5, RFC 9110 4.2.3 paragraph 4); other
+  methods get `/` for an empty path, as before.
 - **Behaviour change:** a request with `Content-Type` lines of differing values is `400` and the connection closes
   (RFC 9110 8.3); 0.1.0 served it. Identical repeats are still accepted.
 - `Request::combined_header`: the lines of a list field joined with `, ` in order (RFC 9110 5.2).

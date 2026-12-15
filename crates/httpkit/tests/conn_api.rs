@@ -310,6 +310,32 @@ fn conn_api_options_asterisk_is_delivered_to_the_program() {
     }
 }
 
+/// RFC 9110 section 4.2.3: an empty path is "/" only when the target is not that of an `OPTIONS`;
+/// RFC 9112 section 3.2.4 paragraph 5: the empty path and no query is the server-wide request.
+#[test]
+fn conn_api_options_absolute_form_with_empty_path_is_the_server_wide_request() {
+    for (line, path, query, port) in [
+        ("OPTIONS http://h:81 HTTP/1.1", "*", None, Some(81)),
+        ("OPTIONS http://H HTTP/1.1", "*", None, None),
+        ("OPTIONS http://h/ HTTP/1.1", "/", None, None),
+        ("OPTIONS http://h/x HTTP/1.1", "/x", None, None),
+        ("OPTIONS http://h?q=1 HTTP/1.1", "/", Some("q=1"), None),
+        ("GET http://h HTTP/1.1", "/", None, None),
+        ("HEAD http://h HTTP/1.1", "/", None, None),
+        ("GET http://h?q=1 HTTP/1.1", "/", Some("q=1"), None),
+    ] {
+        let mut c = plain();
+        feed(&mut c, format!("{line}\r\nHost: other\r\n\r\n").as_bytes());
+        let h = head(&mut c);
+        assert_eq!(
+            (h.path.as_str(), h.query.as_deref()),
+            (path, query),
+            "{line}"
+        );
+        assert_eq!(h.authority.and_then(|a| a.port), port, "{line}");
+    }
+}
+
 /// asterisk-form is for `OPTIONS` alone, and is that one octet.
 #[test]
 fn conn_api_asterisk_form_is_400_for_every_other_method_and_spelling() {
