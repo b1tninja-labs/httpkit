@@ -55,6 +55,78 @@
 //! [`ClientConnection::abort`] instead, which never completes a body;
 //! [`ClientConnection::response_started`] says whether any of a response had arrived.
 //!
+//! # TLS wrappers and a truncated close
+//!
+//! A TLS stream given to [`exchange`] must end in one of two ways. A valid closure alert
+//! (`close_notify`) is end of file, `Ok(0)`. A peer that closed the socket without one, a
+//! truncated close (RFC 9112 section 9.8 paragraph 3 calls it an incomplete close), must be an
+//! `Err`, such as [`std::io::ErrorKind::UnexpectedEof`], and never `Ok(0)`: `exchange` takes
+//! `Ok(0)` for the end of a response that has neither `Content-Length` nor chunked coding, and
+//! such a response is complete only if a valid closure alert has been received (section 9.8
+//! paragraph 6). A wrapper that turns a truncated close into end of file lets an attacker cut a
+//! body short and have it taken for the whole. A fatal alert is an `Err` too.
+//!
+//! ```
+//! use std::io::{self, Cursor, Read, Write};
+//!
+//! use httpkit::client::{self, ClientConnection, ClientLimits, ExchangeError, RequestSpec};
+//!
+//! /// Stands in for a TLS client over a socket: `plain` is what the engine has decrypted,
+//! /// `notified` is whether the peer's closure alert came after it.
+//! struct Tls {
+//!     plain: Cursor<Vec<u8>>,
+//!     notified: bool,
+//!     sent: Vec<u8>,
+//! }
+//!
+//! impl Read for Tls {
+//!     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+//!         let n = self.plain.read(buf)?;
+//!         if n == 0 && !self.notified {
+//!             // The socket ended without `close_notify`: not end of file.
+//!             return Err(io::ErrorKind::UnexpectedEof.into());
+//!         }
+//!         Ok(n)
+//!     }
+//! }
+//!
+//! impl Write for Tls {
+//!     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+//!         self.sent.extend_from_slice(data);
+//!         Ok(data.len())
+//!     }
+//!     fn flush(&mut self) -> io::Result<()> {
+//!         Ok(())
+//!     }
+//! }
+//!
+//! let request = RequestSpec {
+//!     method: "GET",
+//!     target: "/",
+//!     host: "example.org",
+//!     headers: &[],
+//!     body: b"",
+//! };
+//! // No `Content-Length`: the body runs to the end of the stream.
+//! let response = b"HTTP/1.1 200 OK\r\n\r\nhello";
+//!
+//! let mut stream = Tls { plain: Cursor::new(response.to_vec()), notified: true, sent: Vec::new() };
+//! let mut connection = ClientConnection::new(ClientLimits::default());
+//! let done = client::exchange(&mut connection, &mut stream, &request).unwrap();
+//! assert_eq!(&done.body[..], b"hello");
+//!
+//! // The same bytes with the socket cut instead: an error, and no body.
+//! let mut stream = Tls { plain: Cursor::new(response.to_vec()), notified: false, sent: Vec::new() };
+//! let mut connection = ClientConnection::new(ClientLimits::default());
+//! match client::exchange(&mut connection, &mut stream, &request) {
+//!     Err(ExchangeError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+//!     other => panic!("{other:?}"),
+//! }
+//! ```
+//!
+//! Without `exchange`, the same rule is the caller's: call [`ClientConnection::finish`] only
+//! after a valid closure alert, and [`ClientConnection::abort`] after a truncated close.
+//!
 //! # Time limits
 //!
 //! Nothing here reads a clock. A server that sends an octet at a time satisfies every per-read

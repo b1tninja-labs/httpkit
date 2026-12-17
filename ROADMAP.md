@@ -13,7 +13,7 @@ Status:
   the row id, never deleted, moved to the owning module's tests when the row is built (a pointer stays here). **That stub
   file does not exist yet** (row `plan.stubs`): until it is generated the Test column of an `[open]` row names a test that
   is still to be created. An `[ok]` row names tests that exist.
-- `[ok]` the named tests exist, passed, and each was shown to fail when the behaviour it checks was broken once. The rows marked `[ok]` were closed by the extraction of `pxekit-http` (`docs/evidence.md`); every other row is `[open]`.
+- `[ok]` the named tests exist, passed, and each was shown to fail when the behaviour it checks was broken once. The first rows marked `[ok]` were closed by the extraction of `pxekit-http` (`docs/evidence.md`), the rest by later work whose mutation runs are in the other `docs/evidence-*.md` files named in the Test column; every row that is not `[ok]` is `[open]`.
 
 Anchors cite sources as listed in `docs/sources.md`. "(primarysource)" means the section was read through the `rfc_*` tools
 in this session, and the claim in the row follows the text read. Every section cited has been read (row `src.read-daggers`); a

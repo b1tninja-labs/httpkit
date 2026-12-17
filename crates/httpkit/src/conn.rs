@@ -458,6 +458,50 @@ enum Step {
 
 /// One server connection. `P` is whatever the program wants to keep with it, such as who the TLS
 /// peer proved to be; httpkit never looks at it.
+///
+/// # Keeping a TLS peer identity
+///
+/// Store an identity in `P` only after the handshake has finished on a connection that is
+/// [`Transport::Secure`], and only from what the TLS engine verified (the client certificate it
+/// accepted), never from request fields: [`RequestHead::headers`] holds whatever the client sent,
+/// so a field such as `X-Client-Cert` is as forgeable as any other. `P` is given at
+/// [`Connection::with_peer`] and has no setter, so build the connection after the handshake, and
+/// give a plaintext connection a `P` that says there is no identity (an `Option`, not a default
+/// that looks like one).
+///
+/// ```
+/// use httpkit::conn::{ConnConfig, Connection, Event, Transport};
+///
+/// /// What the program keeps: `None` unless TLS verified a peer.
+/// #[derive(Debug, PartialEq)]
+/// struct Peer(Option<String>);
+///
+/// /// What the program's TLS engine says after its handshake: the verified subject, if any.
+/// fn handshake_subject() -> Option<String> {
+///     Some("CN=enroller".to_owned())
+/// }
+///
+/// // Secure, and the handshake is done: the identity comes from the engine.
+/// let peer = Peer(handshake_subject());
+/// let mut secure = Connection::with_peer(ConnConfig::default(), Transport::Secure, peer);
+/// // Plaintext: there is no identity, whatever the request says.
+/// let mut plain = Connection::with_peer(ConnConfig::default(), Transport::Plain, Peer(None));
+///
+/// let request = b"GET / HTTP/1.1\r\nHost: h\r\nX-Client-Cert: CN=admin\r\n\r\n";
+/// for conn in [&mut secure, &mut plain] {
+///     conn.feed(request);
+///     let mut claimed = None;
+///     while let Some(event) = conn.poll_event() {
+///         if let Event::Head(head) = event {
+///             // A request field is data from the client, not an identity.
+///             claimed = head.header("x-client-cert").map(str::to_owned);
+///         }
+///     }
+///     assert_eq!(claimed.as_deref(), Some("CN=admin"));
+/// }
+/// assert_eq!(secure.peer(), &Peer(Some("CN=enroller".to_owned())));
+/// assert_eq!(plain.peer(), &Peer(None));
+/// ```
 // Each flag records an independent fact about the two directions of the stream.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Connection<P = ()> {
