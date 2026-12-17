@@ -244,3 +244,20 @@ sources from before the move as well as after it.
 |---|---|---|
 | M1 | `message::is_tchar` stops accepting `\|` | seven of the nine tests fail (server, client and chunked) |
 | M2 | `message::is_field_text` takes `0x7E` for the limit and not `0x7F` | the client request, reason phrase and transfer-coding tests fail |
+
+## The response header-value check calls the shared helper, 2026-12-16
+
+`response.rs::encode_status_head` (behind `encode_head`, `Connection::respond` and `Session`) carried a header-value check
+of its own, `b == b'\t' || (0x20..0x7f).contains(&b)`, which is `message::is_field_text_ascii` written out again. It now
+calls that helper. The header-name rule there (letters, digits and `-`, stricter than `token`) is unchanged. Nothing public
+changed.
+
+`tests/response_value_differential.rs` keeps a copy of the old check and compares it with `encode_head` as the public path:
+each of U+0000 to U+00FF alone, at the front, at the end, in the middle and repeated (a `&str` cannot hold a lone octet from
+0x80 up, so those go in as the characters whose encoding is two octets from 0x80 up), the empty value, and values of 63 to
+70000 octets with one of ten different characters (NUL, CR, LF, DEL, U+0080, U+00E9, U+1F600, HTAB, SP, `~`) at the front,
+middle and end. It passes on the sources from before the change as well as after it.
+
+| Id | What was broken | Result |
+|---|---|---|
+| V1 | `message::is_field_text_ascii` returns `is_field_text(b)`, dropping the `is_ascii` test | both tests fail (a value with U+00E9 is accepted) |

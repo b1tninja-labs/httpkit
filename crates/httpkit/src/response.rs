@@ -162,7 +162,7 @@ pub(crate) fn encode_status_head(
     let mut out = format!("HTTP/1.1 {} {}\r\n", status.code, status.reason);
     for (n, v) in headers {
         let name_ok = !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-        let value_ok = v.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b));
+        let value_ok = v.bytes().all(crate::message::is_field_text_ascii);
         if !name_ok || !value_ok {
             return Err(ResponseError(format!("{n}: {v:?}")));
         }
