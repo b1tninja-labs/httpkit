@@ -207,3 +207,30 @@ Broken once, one at a time, then reverted:
 
 Not verified: no run over TCP or TLS for either; memory is shown by the size of what is held and written, not measured
 with an allocator; a body over 4 GiB, or a 32-bit target, was not run. No mutation sweep was run on these lines.
+
+## Redirects (2026-12-21)
+
+`src/uri.rs` and `src/redirect.rs`; tests `tests/uri.rs` (7) and `tests/redirect.rs` (11), public API only. The sections
+read are listed in `rfc-map.md`. `client.rs` is not changed.
+
+The two test files were written before the two modules but were not run against a stub first: that they can fail is
+shown by the mutations below, each applied alone, run against both suites and reverted.
+
+| Mutant | Change | Result |
+|---|---|---|
+| M1 | `300` followed too | caught |
+| M2, M3 | `POST` kept on `301`/`302`; changed on `307` | caught |
+| M4 | `303` changes `HEAD` to `GET` | caught |
+| M5, M6 | content, or content fields, kept when the method changes | caught |
+| M7 to M9 | credentials kept across origins; `Proxy-Authorization` or a caller's field forgotten | caught |
+| M10 | `https` to `http` allowed | caught |
+| M11 | one redirect more than the limit | caught |
+| M12 | second `Location` ignored | caught |
+| M13 | fragment not inherited | caught |
+| M14 | `Location` length not checked | **survived at first**: the resolved-length check covered every test case. A `Location` of dot segments longer than the limit that resolves to a short URI was added to `hostile_redirect_uris_are_bounded`, which then failed under M14 |
+| M15, M16 | resolved length not checked; predicate ignored | caught |
+| M17 to M19 | dot-segment step C, query inheritance, merge with an empty base path | caught |
+| M20 to M23 | userinfo, empty host, host case, scheme in the origin | caught |
+| M24, M25 | one hex digit after `%` accepted; a `//` path written without authority | caught |
+
+Not verified: no redirect from a third-party server; `follow` was run over `ClientConnection` with canned octets only.

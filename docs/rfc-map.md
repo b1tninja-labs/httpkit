@@ -123,6 +123,20 @@ no row relies on them: any Digest, Cookie, authentication-scheme, compression or
 WebSocket RFC (none is in scope). RFC 9112 itself cites `[Linhart]` (Linhart, Klein, Heled, Orrin, "HTTP Request
 Smuggling") for request smuggling and `[Klein]` for response splitting; neither is an RFC and neither is in a corpus here.
 
+## Redirects and URI references, read 2026-12-21
+
+Read through `rfc_read` for `src/redirect.rs` and `src/uri.rs`. The tool reported no erratum on any of these sections.
+
+| Section | Used for |
+|---|---|
+| RFC 9110 4.1, 4.2 | `URI-reference`; 8000 octets as the least to support; `http` and `https` URIs, default ports, empty host invalid, userinfo to be treated as an error (4.2.4 paragraph 4), normalisation (4.2.3) |
+| RFC 9110 4.3.1 | the origin: scheme, host, port |
+| RFC 9110 9.2 | safe methods, for what a predicate may want to refuse |
+| RFC 9110 10.2.2 | `Location` is one URI-reference, resolved against the target URI; fragment inheritance |
+| RFC 9110 15.4 | which statuses redirect, the method rules (307 MUST NOT change it), the fields to remove (paragraph 6), cycles (paragraph 7) |
+| RFC 3986 3.1, 3.2, 4.1 to 4.3 (3.3 and 4 by their rules) | the grammar of scheme, authority and reference |
+| RFC 3986 5 | base, the transform of 5.2.2, merge (5.2.3), `remove_dot_segments` (5.2.4), recomposition (5.3), the examples of 5.4 as tests |
+
 ## Enrollment over HTTP (EST), read 2026-12-15
 
 `rfc_info` and `rfc_errata` on each, for `docs/enrollment.md`. None of these is built; they are listed so that nobody cites

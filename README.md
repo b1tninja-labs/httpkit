@@ -94,7 +94,7 @@ also needs `max_chunk_overhead` raised.
 | Line folding | Each obs-fold in a response is replaced by one SP before the value is read, as RFC 9112 5.2 requires of a user agent, so framing is judged on the unfolded value. A response with a fold in any head ends the connection's reuse. Folded chunked trailers are refused. |
 | Reuse | `is_reusable` is false after `close` from either side, HTTP/1.0 without `keep-alive`, a close-delimited body, a folded head, `finish` or `abort`, unsent content, or any error in a response. |
 | Limits | `ClientLimits` (`docs/limits.md`): 16 KiB head, 64 fields, 65536 octets of content (`exchange_to` takes its own cap), 8 interim responses. |
-| Not built | TLS, timeouts, pipelining, redirects, retries, a connection pool, proxy requests, trailers (read and dropped), content decoding. |
+| Not built | TLS, timeouts, pipelining, redirects by the connection itself (see Redirects), retries, a connection pool, proxy requests, trailers (read and dropped), content decoding. |
 
 Over TLS, the stream must report an incomplete close as an error and not as end of file (RFC 9112 9.8), or a
 close-delimited body could be cut short unnoticed.
@@ -103,6 +103,21 @@ close-delimited body could be cut short unnoticed.
 server said, so give a stream with a write time-out a read time-out too. It does not look for data already waiting on an
 idle stream. A caller that must hear an early refusal while the server keeps the connection open, or distrusts the
 server's framing across requests, drives the connection by hand (see the documentation of `exchange`).
+
+## Redirects
+
+`redirect::Redirect` holds a request and, given the status and fields of its response, says whether that is the final
+response or rewrites the request for the next target. It opens nothing: the caller makes each exchange, directly or
+through `redirect::follow`, with its own connections and TLS.
+
+| Area | Behaviour |
+| --- | --- |
+| Followed | `301`, `302`, `303`, `307`, `308` with exactly one `Location`; anything else, `300` included, is returned as the final response. |
+| Limits | The caller's hop limit; `Location` and the resolved URI at most 8000 octets unless set otherwise. |
+| Target | Strict RFC 3986 reference, resolved against the current target; `http` or `https` only, no userinfo. The caller's predicate sees the absolute target, the method, whether there is content and whether the origin changes, and can refuse. `https` to `http` is refused unless the policy allows it. A fragment is inherited. |
+| Method | `POST` becomes `GET` on `301`, `302` and `303`, and other methods but `HEAD` on `303`; `307` and `308` never change method or content. |
+| Fields | Another origin: `Authorization`, `Cookie`, `Proxy-Authorization` and any the caller names are removed for good. Content dropped: `Content-*`, `Digest`, `Repr-Digest`, `Last-Modified`, `Expect` too. Connection fields go; `Host` is written from the target. |
+| Not done | Cookies are not stored, nothing is retried, permanent redirects are not remembered, an `IPvFuture` host is refused. |
 
 ## Sources
 

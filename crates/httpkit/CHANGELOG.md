@@ -7,6 +7,13 @@
   `Streamed`; fails with `StreamError`, which tells a sink failure from a failed exchange. A body cut short is an error.
 - `client::Deadline`: a `Read + Write` wrapper that fails with `TimedOut` once a caller-supplied closure says time is
   up, asked before every read, write and flush. It reads no clock and cannot interrupt a blocked call.
+- `redirect` module: following `301`, `302`, `303`, `307` and `308` without I/O (`Redirect`, `RedirectPolicy`, `Step`,
+  `NextHop`, `RedirectError`), and `follow` over a closure that performs one exchange. A hop limit, a caller predicate
+  over the next absolute target, `Authorization`, `Cookie` and `Proxy-Authorization` removed when the origin changes,
+  no `https` to `http` unless asked, method and content changed as RFC 9110 15.4 allows or requires.
+- `uri` module: a strict parser for `http` and `https` URIs (`HttpUri`, `Scheme`, `UriError`) and RFC 3986 section 5
+  reference resolution (`resolve`, `HttpUri::join`).
+- Additions only: nothing existing changes.
 
 ## Unreleased (0.2.0)
 

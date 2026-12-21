@@ -12,6 +12,9 @@ directory under `crates/`.
 - Lints are configured in the manifest (`[lints]`), not with `#![...]` attributes scattered in files. The one exception
   is at the top of `crates/httpkit/src/lib.rs`: the lints against panicking constructs are denied there for the library
   outside tests, which the manifest table, covering every target, cannot say.
+- `src/uri.rs` reads URI references and `http`(`s`) URIs and resolves them; `src/redirect.rs` decides what a `3xx`
+  means for a client request. Both are sans-I/O and sit beside `client.rs`, which they use only through `RequestSpec` and
+  `Response`.
 - Library code does not index, slice, add without saying what happens on overflow, `unwrap`, `assert!` or call `drain`,
   `copy_from_slice` or `split_at`; `src/octets.rs` has the slice operations that cannot panic (`tests/lint.rs`).
 - `src/message.rs` holds the byte classes of a message that the server parser, the client and the chunked decoder share
