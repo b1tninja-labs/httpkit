@@ -2,6 +2,8 @@
 
 ## Unreleased (0.2.0)
 
+## 0.2.0 - 2026-12-21
+
 - The library denies the constructs that can panic (indexing, slicing, unchecked arithmetic, `unwrap`, `expect`,
   `panic!`) outside tests. **Behaviour change**, for code that breaks a trait's contract only: a `FileProvider` or a
   `Read` that reports more octets than the buffer it was given holds is an `InvalidData` error (it panicked).

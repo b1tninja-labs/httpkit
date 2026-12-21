@@ -23,7 +23,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-httpkit = { version = "0.1.0", path = "../httpkit" }
+httpkit = { version = "0.2.0", path = "../httpkit" }
 
 [lints]
 workspace = true
