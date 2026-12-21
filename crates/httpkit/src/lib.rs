@@ -43,10 +43,12 @@ mod message;
 mod octets;
 pub mod provider;
 pub mod range;
+pub mod redirect;
 pub mod request;
 pub mod response;
 pub mod sandbox;
 pub mod session;
+pub mod uri;
 
 pub use body::BodyPolicy;
 pub use chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress, TrailerField};
