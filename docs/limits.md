@@ -46,6 +46,10 @@ them limits time: see `client::exchange_with` and `ClientConnection::abort`.
 | `max_trailer_fields` | 32 | Most trailer field lines. | `Chunked(TrailerTooManyFields)` |
 | `max_chunk_overhead` | 262144 | Most octets in a chunked body that are not chunk data. | `Chunked(OverheadExceeded)` |
 
+`client::exchange_to` takes a `u64` cap with the call, which takes the place of `max_body` for that exchange; at and one
+over are tested in `crates/httpkit/tests/client_stream.rs`. The other limits hold, `max_chunk_overhead` over the whole
+body: a large chunked download needs it raised (with 8 KiB chunks the default allows about 250 MiB).
+
 A chunked body of very small chunks can reach `max_chunk_overhead` before `max_body`: one-octet chunks cost five framing
 octets each, so the default 262144 allows about 52000 of them.
 

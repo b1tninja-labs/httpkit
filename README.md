@@ -75,7 +75,14 @@ and ask `response_started` whether any of a response had arrived.
 
 **Deadlines.** A stream's time-outs bound one read, and a server that sends an octet at a time satisfies all of them.
 `exchange` therefore has no deadline. `exchange_with` takes a callback, called before every write, flush and read, that
-can cancel; with the sans-I/O calls the caller checks its clock between reads and calls `abort`.
+can cancel; with the sans-I/O calls the caller checks its clock between reads and calls `abort`. `Deadline` wraps any
+`Read + Write` and fails with `TimedOut` once a closure of the caller's says time is up; it works with `exchange`,
+`exchange_with` and `exchange_to`. None of these interrupts a blocked read, so set socket time-outs too.
+
+**Large bodies.** `exchange_to(&mut connection, &mut stream, &request, &mut sink, max_body)` writes the content to a
+`Write` as it is decoded, in bounded memory, under a cap that replaces `ClientLimits::max_body` for that call. The sink
+has received content before the response is known to be complete, so discard it on any error. A large chunked body
+also needs `max_chunk_overhead` raised.
 
 | Area | Behaviour |
 | --- | --- |
@@ -86,7 +93,7 @@ can cancel; with the sans-I/O calls the caller checks its clock between reads an
 | Strictness | CRLF only and no whitespace before the colon or before the first field line. One tolerance: a status line may end straight after the code, without the SP a server must send (RFC 9112 4). |
 | Line folding | Each obs-fold in a response is replaced by one SP before the value is read, as RFC 9112 5.2 requires of a user agent, so framing is judged on the unfolded value. A response with a fold in any head ends the connection's reuse. Folded chunked trailers are refused. |
 | Reuse | `is_reusable` is false after `close` from either side, HTTP/1.0 without `keep-alive`, a close-delimited body, a folded head, `finish` or `abort`, unsent content, or any error in a response. |
-| Limits | `ClientLimits` (`docs/limits.md`): 16 KiB head, 64 fields, 65536 octets of content, 8 interim responses. |
+| Limits | `ClientLimits` (`docs/limits.md`): 16 KiB head, 64 fields, 65536 octets of content (`exchange_to` takes its own cap), 8 interim responses. |
 | Not built | TLS, timeouts, pipelining, redirects, retries, a connection pool, proxy requests, trailers (read and dropped), content decoding. |
 
 Over TLS, the stream must report an incomplete close as an error and not as end of file (RFC 9112 9.8), or a

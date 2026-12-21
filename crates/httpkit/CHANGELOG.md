@@ -1,6 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `client::exchange_to`: an exchange whose response content is written to a `std::io::Write` sink as it is decoded,
+  under a cap given with the call (it takes the place of `ClientLimits::max_body` for that exchange). Returns
+  `Streamed`; fails with `StreamError`, which tells a sink failure from a failed exchange. A body cut short is an error.
+- `client::Deadline`: a `Read + Write` wrapper that fails with `TimedOut` once a caller-supplied closure says time is
+  up, asked before every read, write and flush. It reads no clock and cannot interrupt a blocked call.
+
 ## Unreleased (0.2.0)
+
+## 0.2.0 - 2026-12-21
 
 - The library denies the constructs that can panic (indexing, slicing, unchecked arithmetic, `unwrap`, `expect`,
   `panic!`) outside tests. **Behaviour change**, for code that breaks a trait's contract only: a `FileProvider` or a

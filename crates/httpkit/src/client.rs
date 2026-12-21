@@ -134,6 +134,13 @@
 //! time between reads and [`ClientConnection::abort`] when it is up; [`exchange_with`] does the
 //! same for a blocking stream.
 //!
+//! [`Deadline`] does that for any blocking `Read + Write`, as a wrapper.
+//!
+//! # Large bodies
+//!
+//! [`exchange`] keeps the content in [`Response::body`], up to [`ClientLimits::max_body`].
+//! [`exchange_to`] writes it to a sink as it is decoded, under a cap given with the call.
+//!
 //! # Strictness
 //!
 //! Lines end in CRLF only; a bare LF or bare CR is refused (RFC 9112 section 2.2 paragraphs 3 and 4
@@ -175,6 +182,12 @@ use std::io::{self, Read, Write};
 use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
 use crate::request::{Version, parse_authority, parse_content_length};
 use crate::{message, octets};
+
+mod deadline;
+mod stream;
+
+pub use deadline::Deadline;
+pub use stream::{StreamError, Streamed, exchange_to};
 
 /// Limits on what a server may send. Exceeding one is an error, never a truncation; a value equal
 /// to the limit is accepted.
@@ -396,7 +409,7 @@ enum Phase {
     /// Reading a status line and field section.
     Head,
     /// This many octets of content are left, more than zero.
-    Length(usize),
+    Length(u64),
     Chunked(Box<ChunkedDecoder>),
     UntilClose,
 }
@@ -424,6 +437,10 @@ pub struct ClientConnection {
     /// No further request may be sent.
     closing: bool,
     failed: Option<ClientError>,
+    /// Takes the place of `limits.max_body` while [`exchange_to`] runs.
+    body_cap: Option<u64>,
+    /// Content of the current response already handed to a sink and no longer held.
+    streamed: u64,
 }
 
 impl ClientConnection {
@@ -444,7 +461,15 @@ impl ClientConnection {
             ready: None,
             closing: false,
             failed: None,
+            body_cap: None,
+            streamed: 0,
         }
+    }
+
+    /// The most content a response may have.
+    fn cap(&self) -> u64 {
+        self.body_cap
+            .unwrap_or_else(|| u64::try_from(self.limits.max_body).unwrap_or(u64::MAX))
     }
 
     /// Queues one request for [`ClientConnection::poll_transmit`].
@@ -489,6 +514,7 @@ impl ClientConnection {
         self.closing = close;
         self.interim = 0;
         self.started = false;
+        self.streamed = 0;
         self.head.clear();
         self.phase = Phase::Head;
         Ok(())
@@ -667,6 +693,7 @@ impl ClientConnection {
 
     /// Reads from the start of `data`, which is not empty, and returns how much was used.
     fn step(&mut self, data: &[u8]) -> Result<usize, ClientError> {
+        let room = self.cap().saturating_sub(self.streamed);
         // Nothing can answer a request whose head has not left (RFC 9112 section 9.2).
         if matches!(self.phase, Phase::Idle) || self.out_pos < self.out_head {
             return Err(ClientError::UnsolicitedData);
@@ -681,11 +708,11 @@ impl ClientConnection {
                     .map_or(Ok(0), |&b| self.head_octet(b).map(|()| 1));
             }
             Phase::Length(left) => {
-                let take = data.len().min(*left);
+                let take = data.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
                 if let Some(r) = &mut self.current {
                     r.body.extend_from_slice(octets::upto(data, take));
                 }
-                *left = left.saturating_sub(take);
+                *left = left.saturating_sub(u64::try_from(take).unwrap_or(u64::MAX));
                 (take, *left == 0)
             }
             Phase::Chunked(decoder) => {
@@ -704,7 +731,9 @@ impl ClientConnection {
             }
             Phase::UntilClose => {
                 if let Some(r) = &mut self.current {
-                    if data.len() > self.limits.max_body.saturating_sub(r.body.len()) {
+                    let held = u64::try_from(r.body.len()).unwrap_or(u64::MAX);
+                    let new = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                    if new > room.saturating_sub(held) {
                         return Err(ClientError::BodyTooLarge);
                     }
                     r.body.extend_from_slice(data);
@@ -763,7 +792,7 @@ impl ClientConnection {
         let framing = if self.head_request || status == 204 || status == 304 {
             Phase::Idle
         } else {
-            body_phase(&head, &self.limits)?
+            body_phase(&head, &self.limits, self.cap())?
         };
         self.current = Some(head.response);
         match framing {
@@ -965,7 +994,7 @@ fn members<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<
 
 /// How the content of a final response that may have content is delimited. [`Phase::Idle`] means
 /// there is none.
-fn body_phase(head: &Head, limits: &ClientLimits) -> Result<Phase, ClientError> {
+fn body_phase(head: &Head, limits: &ClientLimits, cap: u64) -> Result<Phase, ClientError> {
     let headers = &head.response.headers;
     let lengths: Vec<&str> = headers
         .iter()
@@ -1010,7 +1039,7 @@ fn body_phase(head: &Head, limits: &ClientLimits) -> Result<Phase, ClientError> 
         }
         return Ok(Phase::Chunked(Box::new(ChunkedDecoder::new(
             ChunkedLimits {
-                max_body: u64::try_from(limits.max_body).unwrap_or(u64::MAX),
+                max_body: cap,
                 max_size_line: limits.max_size_line,
                 max_chunk_ext_total: limits.max_chunk_ext_total,
                 max_trailer_total: limits.max_trailer_total,
@@ -1026,8 +1055,7 @@ fn body_phase(head: &Head, limits: &ClientLimits) -> Result<Phase, ClientError> 
     // paragraph 10).
     let length = parse_content_length(&lengths).map_err(|_| ClientError::BadContentLength)?;
     let length = length
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n <= limits.max_body)
+        .filter(|&n| n <= cap)
         .ok_or(ClientError::BodyTooLarge)?;
     Ok(if length == 0 {
         Phase::Idle
@@ -1162,14 +1190,28 @@ pub fn exchange_with<S: Read + Write + ?Sized>(
     connection: &mut ClientConnection,
     stream: &mut S,
     spec: &RequestSpec<'_>,
+    check: impl FnMut() -> ControlFlow<()>,
+) -> Result<Response, ExchangeError> {
+    run(connection, stream, spec, check, |_| {
+        ControlFlow::Continue(())
+    })
+}
+
+/// The loop behind [`exchange_with`] and [`exchange_to`]. `fed` is called after every `feed` and
+/// `finish`, before the response is taken; `Break` cancels, as `check` does.
+fn run<S: Read + Write + ?Sized>(
+    connection: &mut ClientConnection,
+    stream: &mut S,
+    spec: &RequestSpec<'_>,
     mut check: impl FnMut() -> ControlFlow<()>,
+    mut fed: impl FnMut(&mut ClientConnection) -> ControlFlow<()>,
 ) -> Result<Response, ExchangeError> {
     connection.send_request(spec)?;
     let result = match send(connection, stream, &mut check) {
-        Ok(()) => receive(connection, stream, &mut check),
+        Ok(()) => receive(connection, stream, &mut check, &mut fed),
         // The server may have answered and closed: listen, if it can have (section 9.2).
         Err(ExchangeError::Io(error)) if connection.out_pos >= connection.out_head => {
-            match receive(connection, stream, &mut check) {
+            match receive(connection, stream, &mut check, &mut fed) {
                 Ok(response) => {
                     connection.closing = true;
                     Ok(response)
@@ -1220,6 +1262,7 @@ fn receive<S: Read + ?Sized>(
     connection: &mut ClientConnection,
     stream: &mut S,
     check: &mut impl FnMut() -> ControlFlow<()>,
+    after_feed: &mut impl FnMut(&mut ClientConnection) -> ControlFlow<()>,
 ) -> Result<Response, ExchangeError> {
     let mut buf = [0; 4096];
     loop {
@@ -1236,6 +1279,7 @@ fn receive<S: Read + ?Sized>(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };
+        proceed(&mut || after_feed(connection))?;
         // A complete response wins over an error caused by what came after it.
         if let Some(response) = connection.poll_response() {
             return Ok(response);

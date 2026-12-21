@@ -186,3 +186,24 @@ response waits; `finish` ending reuse; each rule of the target; the status line'
 a transfer coding; each of the six chunked limits; listening after a failed write, its guard, its end of reuse and its
 cancellation; the abort on cancel and on a stream failure; the piecewise write; each `check`; `Interrupted` and a write
 of nothing.
+
+## Content to a sink, and a whole-exchange deadline
+
+`client::exchange_to` (`src/client/stream.rs`) and `client::Deadline` (`src/client/deadline.rs`), tested by
+`tests/client_stream.rs`, `tests/client_deadline.rs` and one unit test in `stream.rs` that looks at what the connection
+still holds. Both suites were first run against pass-through stubs (`exchange_to` buffering as `exchange` does,
+`Deadline` never expiring): all six sink tests and both expiry tests failed.
+
+To make the cap independent of `ClientLimits::max_body`, the connection now counts content in `u64`: a private per-call
+cap, and a private count of what has been handed to the sink. `exchange_with` and `exchange_to` share one loop.
+
+Broken once, one at a time, then reverted:
+
+| Removed or changed | Failing tests |
+|---|---|
+| `deliver` keeping what it has written (`response.body.clear()` gone) | `delivered_content_is_not_kept`, `a_body_far_over_max_body_reaches_the_sink_in_bounded_pieces`, `the_cap_is_accepted_at_and_refused_one_over_in_every_framing`, `a_deadline_ends_a_streamed_body_that_dribbles` |
+| The cap not reduced by what has left for the sink (close-delimited content) | `the_cap_is_accepted_at_and_refused_one_over_in_every_framing` |
+| `Deadline::flush` not checking the time | `an_expired_deadline_stops_before_every_kind_of_call` |
+
+Not verified: no run over TCP or TLS for either; memory is shown by the size of what is held and written, not measured
+with an allocator; a body over 4 GiB, or a 32-bit target, was not run. No mutation sweep was run on these lines.
