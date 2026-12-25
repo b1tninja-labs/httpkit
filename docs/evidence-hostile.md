@@ -318,3 +318,68 @@ subtraction and a `Content-Length` past 64 bits is over any cap. `Deadline` asks
   equivalence.
 * `Redirect` derives `Debug`, which prints the field values, credentials included.
 * A sink that panics and is caught leaves the connection in the middle of a response, part of its content gone.
+
+## A longer fuzzing campaign, 2026-12-25
+
+Run on the sources of `e7e8cce`. No crash, no failed assertion, no timeout (20 s limit) and no AddressSanitizer report
+from any target. Nothing under `crates/httpkit/src` was changed.
+
+### What the targets now assert
+
+Before this, `conn`, `session` and `parsers` looked for panics (and, in `conn`, a wedge). The client's response reader
+had no target.
+
+| Target | Asserted, besides no panic |
+|---|---|
+| `conn` | the same requests, content, failures, output and closing however the input is cut, for a program that answers at the head, at the end or streams; the client reads each response back with its status, an echoed field and its content, with nothing left over |
+| `session` | the same output and closing however the input is cut, under default and small limits, draining content or refusing it |
+| `differential` (new) | `conn` and `Session` answer each request after the same number of octets, with the same status and decision to close; the comparison is a copy of the one in `tests/hostile_conn_fuzz.rs` |
+| `chunked` (new, out of `parsers`) | the same data, end, error and trailers however the body is cut, under default and small limits; what `encode_chunk` writes decodes to what it was given |
+| `client` (new) | the same response or error however the input is cut; limits hold; `exchange` agrees with `feed`, and `exchange_to` sends its sink what `exchange` keeps |
+| `parsers` | an accepted head is within its limits and not accepted one octet short; an accepted path stays in the sandbox; a date and an entity tag read back as themselves; a range lies inside the representation; `evaluate_preconditions` is called too |
+| `uri`, `redirect` | unchanged: the claims of `tests/hostile_shared_redirect` |
+
+### Numbers
+
+`cargo +nightly build --release --offline --target x86_64-pc-windows-msvc` with rustc 1.102.0-nightly (2026-12-12),
+`libfuzzer-sys` 0.4.13, the sancov and AddressSanitizer flags cargo-fuzz passes, debug assertions and overflow checks.
+Four targets at a time, each on one process, on a PC whose processors other work held at 100 %, so the counts are low
+for the time. Seeds were the string literals of `tests/`, with the option octets in front, at most 500 files a target (two starts given up for slowness added some).
+`-max_len` was 4096 (`differential` 1025), with a dictionary of HTTP tokens and `-print_funcs=0` (on Windows, naming
+each new function stalls the run).
+
+| Target | Seconds | Inputs | Coverage (`cov`) | Features (`ft`) | Corpus at the end |
+|---|---|---|---|---|---|
+| `conn` | 1204 | 314,859 | 2375 | 6436 | 1118 |
+| `session` | 1247 | 362,678 | 2301 | 5712 | 1194 |
+| `differential` | 1244 | 148,178 | 2782 | 8397 | 1161 |
+| `client` | 1202 | 334,381 | 1110 | 3009 | 807 |
+| `chunked` | 1201 | 974,750 | 420 | 1685 | 716 |
+| `parsers` | 1201 | 2,013,284 | 1969 | 7409 | 2332 |
+| `uri` | 1201 | 1,766,464 | 815 | 3232 | 857 |
+| `redirect` | 1201 | 237,780 | 1021 | 5185 | 1028 |
+
+Every target was still adding to its corpus near the end of its time, so none of them is saturated.
+
+### That the new assertions can fail
+
+One fault at a time was switched on in a copy of the tree outside the repository, and the target run from the corpus
+the campaign left. Each was found within 90 s.
+
+| Fault | Target that failed |
+|---|---|
+| `conn` reports a chunked fault in front of the data before it | `conn` |
+| the chunked decoder loses a data octet that arrives alone | `chunked`, `conn` |
+| `Session` refuses a head when a read ends inside its terminator | `session`, `differential` |
+| the client misses the end of counted content when its last octet arrives alone | `client` |
+| `exchange_to` leaves a single octet out of the sink | `client` |
+| a range end clamped to `len` | `parsers` |
+
+### Not covered
+
+The `conn` engine called in an arbitrary order, its timeouts and `on_time`, `Session` over a failing or
+unknown-length `FileProvider`, `Session` time limits, `OPTIONS` configuration and content types, the client's request
+writer with arbitrary fields and bodies, `Deadline`, a failing sink or stream, the preconditions' outcomes (only that
+they are reached without a panic), and `httpkit-cli`. Inputs longer than 4096 octets were not tried, so the default
+limits above that size (request line, head, `max_body`, the input and output windows) were not reached from `conn`,
+`session` or `client`; the small limits were. Linux and other sanitizers were not used.
