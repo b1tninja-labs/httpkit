@@ -142,8 +142,9 @@ kept after an I/O failure, idle data accepted, and unsent content not ending reu
 
 ## Not verified
 
-* No interoperation with a third-party server or TLS library: loopback peers are this crate's `Session` and scripted
-  octets, and the DNS over HTTPS exchange uses canned octets from RFC 8484.
+* No interoperation with a TLS library (third-party HTTP servers: see the interoperation section below, 2026-12-25).
+  The loopback suite's own peers are this crate's `Session` and scripted octets, and the DNS over HTTPS exchange uses
+  canned octets from RFC 8484.
 * The loopback suite has been run on Windows and, in CI and under WSL2, on Linux (`evidence-options.md`); not on macOS.
 * The seeded damage test is not coverage-guided fuzzing.
 
@@ -233,7 +234,8 @@ shown by the mutations below, each applied alone, run against both suites and re
 | M20 to M23 | userinfo, empty host, host case, scheme in the origin | caught |
 | M24, M25 | one hex digit after `%` accepted; a `//` path written without authority | caught |
 
-Not verified: no redirect from a third-party server; `follow` was run over `ClientConnection` with canned octets only.
+Not verified at the time: a redirect from a third-party server (since done, see the interoperation section below);
+these suites run `follow` over `ClientConnection` with canned octets only.
 
 ## The sink, the deadline and redirects over loopback (2026-12-24)
 
@@ -279,7 +281,7 @@ The stalled-server test first timed its limit from the connect and failed three 
 (inferred; thirty logged runs did not show it). The clock now starts when content reaches the sink.
 `Deadline::passed` returning true always fails that test.
 
-Not verified: TLS; a third-party server; Linux and macOS for this suite; a body over 4 GiB or a 32-bit target; a
+Not verified at the time: TLS; a third-party server (since done, below); Linux and macOS for this suite; a body over 4 GiB or a 32-bit target; a
 redirect from `https`. No mutation sweep was run.
 
 ## The whole suite on Linux (2026-12-25)
@@ -312,3 +314,66 @@ still fails when broken: the first with `Deadline` never expiring, the second wi
 Not covered: a Linux kernel outside WSL2; the MSRV (1.85) on Linux; `cargo fmt` and `cargo doc` on Linux; TLS; a
 32-bit target. `a_deadline_ends_a_server_that_dribbles_a_head_or_a_body` still counts its 1 s from the connect; it did
 not fail here.
+
+## Interoperation with third-party implementations (2026-12-25)
+
+`crates/httpkit/tests/interop.rs` and the peer programs in `tests/interop/`. Every test is `#[ignore]`d, since each
+needs another runtime; the file's documentation says how to run them. They are left out of the published crate.
+Loopback only; nothing was installed or downloaded. The server under test is `conn::Connection` behind a socket
+(`tests/interop/server.rs`), not `Session`.
+
+| Peer | Version | Its client, this server | This client, its server |
+|---|---|---|---|
+| curl (Windows) | 8.23.0, Schannel | passed | |
+| curl (Git for Windows) | 8.19.0 | passed | |
+| curl (Arch under WSL2) | 8.23.0, OpenSSL | passed | |
+| Python `http.client`, `urllib`; `http.server` | 3.14.3 on Windows, 3.14.10 under WSL2 | passed | passed |
+| Node `http`, `fetch`; `http` server | 25.9.0 on Windows, 22.23.5 under WSL2 | passed | passed |
+| Java `HttpClient`; `com.sun.net.httpserver` | 26.0.1 | passed | passed |
+| .NET `HttpClient`; Kestrel; `HttpListener` (http.sys) | SDK 10.0.403, Windows 11 26300 | passed | passed (both servers) |
+| .NET Framework `HttpWebRequest` (PowerShell 5.1.26100) | Framework 4.8 | passed | |
+| Go `net/http` (under WSL2, both ends) | 1.27.4 | passed | passed |
+
+**Their clients against this server:** `GET`, `HEAD`, connection reuse, chunked and 8 MiB responses, 4 MiB uploads by
+length and chunked, `Expect: 100-continue`, `301`-class redirects followed by the client (`302`, `303`, `307`, `308`;
+`urllib` will not repeat a `POST` on `307`), `204`, `304`, `404`, and refusals `403` on the head, `413` and, where the
+client can send it, `417`. curl also: HTTP/1.0 with and without `Connection: keep-alive`, absolute-form as to a proxy,
+`OPTIONS *`, `501` for `CONNECT` and for `gzip, chunked`, `431`, and a `403` and a `413` heard although the content was
+already on its way (with `Timeouts::drain_bytes` raised to 16 MiB; at the default 64 KiB one run with curl 8.19.0
+lost the answer to a refused 8 MiB upload). Node sent a request trailer, which arrived in `Event::End`. Pipelining: of these clients only
+`HttpWebRequest` does it; six requests queued behind a slow one were read from the socket together and answered in order.
+
+**This client against their servers:** all of the above in the other direction through `exchange`; `exchange_to` with
+8 MiB bodies, by length and chunked, and a cap one octet under; a caller that sends the head, waits, and then sends or
+withholds the content; `redirect::follow` with `Location` from each server, and its limit on a loop; `Deadline` against
+a dripping chunked body; refusals `BodyTooLarge`, `TooManyFields`, `HeadTooLarge` and `UnsupportedTransferCoding`.
+Close-delimited content was read from the Python and Node servers only. Trailers were real ones from Python, Node and
+Go; Kestrel and the JDK server write none on HTTP/1.1.
+
+What the servers would not write themselves was framed by the peer program, so it is not evidence about that
+implementation: all chunked framing from `http.server` (it has no chunked writer), and the `gzip, chunked` field
+everywhere (no server compressed anything).
+
+The tests were seen to fail: no `100 Continue` queued in `conn.rs` (the curl test), a `HEAD` response read as having
+content in `client.rs` (this client against Python), and `Pipelined` off in the PowerShell client, each reverted.
+
+**No defect in the library was found.** curl 8.19.0 sends `Content-Length` beside a caller's
+`Transfer-Encoding: gzip, chunked`, with content that is not chunked; the server answered `400`, as it should.
+Two things it does not do showed up:
+
+* **An early answer to a large upload is often lost.** With `exchange`, `POST`s to a server that answers `403` and
+  closes without reading (a throwaway run, three of each, Windows): at 100 000 octets the `403` was read every time
+  from all five servers that run on Windows here; at 8 MiB it was read from Kestrel and `HttpListener` and lost to a
+  reset from Python, Node and Java; at 64 MiB it was read from `HttpListener` only. This is the limit already stated on
+  `exchange`. The sans-I/O calls, reading while sending, are the way round it.
+* **A sans-I/O caller waiting on `100-continue` cannot tell what it got.** `response_started` is true for a `100` and
+  for the head of a final response whose content has not all arrived, and nothing else says which. A caller that takes
+  it for the former sends content after a refusal, which RFC 9110 section 10.1.1 means it to be able to avoid. The
+  harness reads the status off the wire. Saying it in the API (the number of interim responses, or the status of the
+  head in hand) is a design choice, not made here.
+
+Not verified: TLS; macOS; Go and Linux curl against a Windows process (both ends ran inside WSL2); Perl's
+`HTTP::Daemon` and `HTTP::Tiny`, installed with Git and not tried; `Session` against a third-party client; a body over
+8 MiB as a success; HTTP/1.0 servers; request pipelining from any other client; time limits of `conn` (`on_time` is not
+driven by the harness). One earlier full run on a loaded machine had three client suites (Kestrel, Java, Node) fail at
+`TcpStream::connect` to the peer; the error was not captured and it did not recur.
