@@ -281,3 +281,34 @@ The stalled-server test first timed its limit from the connect and failed three 
 
 Not verified: TLS; a third-party server; Linux and macOS for this suite; a body over 4 GiB or a 32-bit target; a
 redirect from `https`. No mutation sweep was run.
+
+## The whole suite on Linux (2026-12-25)
+
+Run under WSL2 (kernel 6.6.87.2) from a clone inside the Linux filesystem, with the target directory beside it and
+`CARGO_NET_OFFLINE=true`. It takes the place of "Linux ... for this suite" in the section above; macOS is still not run.
+
+| Distro | rustc | clippy |
+|---|---|---|
+| Ubuntu 26.04.1 LTS | 1.101.0 (4fe83d837 2026-12-22) | 0.1.101 |
+| Arch Linux | 1.100.1 (20ddd0171 2026-11-25) | 0.1.100 |
+
+On each, at e7e8cce and again at cc762b4: `cargo test` 621 passed, 0 failed, 2 ignored; `cargo test --release --
+--ignored` 2 passed; `cargo clippy --all-targets -- -D warnings` clean.
+
+Then `client_loopback`, `client_loopback_features`, `client_stream`, `client_deadline` and the CLI's `cli` and `serve`
+were repeated: 30 times in debug and 30 in release, then 20 of each beside 64 busy loops on 32 logical processors, and
+the two ignored tests 5 times. At e7e8cce 7 of the 200 runs failed (the ignored ones not counted), on both distros; at
+cc762b4 none did. Both faults were in the tests, and the library is not changed.
+
+| Test | Failed | Cause |
+|---|---|---|
+| `a_deadline_ends_a_request_that_is_read_slowly` | 6 | The 400 ms limit began before `send_request` copied the 64 MiB body. An instrumented copy saw the first call on the stream after 418 and 437 ms in failing runs (119 ms with the test alone), so nothing was sent and the server read a bare close |
+| `a_deadline_in_exchange_with_ends_a_server_that_dribbles` | 1 | The 200 ms limit began with the request and ran out before a response octet had arrived (`response_started` false) |
+
+The first limit now begins at the first call on the stream, the second at the first octet of the response. A sleep put
+before the exchange reproduced each failure at the same assertion, and the changed tests pass with it in place. Each
+still fails when broken: the first with `Deadline` never expiring, the second with `response_started` always false.
+
+Not covered: a Linux kernel outside WSL2; the MSRV (1.85) on Linux; `cargo fmt` and `cargo doc` on Linux; TLS; a
+32-bit target. `a_deadline_ends_a_server_that_dribbles_a_head_or_a_body` still counts its 1 s from the connect; it did
+not fail here.
