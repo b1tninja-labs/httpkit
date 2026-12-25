@@ -5,6 +5,7 @@
 
 mod client_common;
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::ControlFlow;
@@ -656,8 +657,35 @@ fn exchange_reads_an_early_answer_once_the_write_times_out() {
     server.join().unwrap();
 }
 
+/// Notes when the first octet of a response is read.
+struct FirstRead<'a> {
+    stream: TcpStream,
+    at: &'a Cell<Option<Instant>>,
+}
+
+impl Read for FirstRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        if n > 0 && self.at.get().is_none() {
+            self.at.set(Some(Instant::now()));
+        }
+        Ok(n)
+    }
+}
+
+impl Write for FirstRead<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.stream.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// Every read succeeds well inside the stream's time-out, so only the caller's own deadline ends
-/// this.
+/// this. The deadline is counted from the first octet of the response: counted from the request, it
+/// could pass before the server had run at all.
 #[test]
 fn a_deadline_in_exchange_with_ends_a_server_that_dribbles() {
     let (addr, server) = serve(|mut stream| {
@@ -667,11 +695,15 @@ fn a_deadline_in_exchange_with_ends_a_server_that_dribbles() {
             thread::sleep(Duration::from_millis(5));
         }
     });
-    let mut stream = timed(connect(addr), STALL);
+    let first = Cell::new(None);
+    let mut stream = FirstRead {
+        stream: connect(addr),
+        at: &first,
+    };
     let mut connection = client();
     let started = Instant::now();
     let error = exchange_with(&mut connection, &mut stream, &spec("GET", "/"), || {
-        if started.elapsed() < STALL {
+        if first.get().is_none_or(|at: Instant| at.elapsed() < STALL) {
             ControlFlow::Continue(())
         } else {
             ControlFlow::Break(())
