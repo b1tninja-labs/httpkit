@@ -315,3 +315,50 @@ fn a_complete_response_is_kept_and_a_bodiless_one_writes_nothing() {
         (204, 0, 0)
     );
 }
+
+/// Takes `room` octets, then fails.
+struct FailsAfter {
+    room: usize,
+}
+
+impl Write for FailsAfter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.room {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.room -= data.len();
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The sink fails on the last piece, after the response has ended. What is left of it is not a
+/// response: its earlier content is gone, so it must not be there to take.
+#[test]
+fn a_sink_failure_leaves_no_short_response_to_take() {
+    for framing in FRAMINGS {
+        for room in [0, 3000, 9000] {
+            let mut connection = fresh();
+            let result = fetch(
+                &mut connection,
+                &mut Server::framed(framing, 10_000),
+                &mut FailsAfter { room },
+                1 << 20,
+            );
+            assert!(matches!(result, Err(StreamError::Sink(_))), "{result:?}");
+            assert_eq!(connection.poll_response(), None, "{framing} {room}");
+        }
+    }
+    // The whole response in one read: it has ended before the sink is first asked.
+    let mut connection = fresh();
+    let result = fetch(
+        &mut connection,
+        &mut Server::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+        &mut FailsAfter { room: 0 },
+        100,
+    );
+    assert!(matches!(result, Err(StreamError::Sink(_))), "{result:?}");
+    assert_eq!(connection.poll_response(), None);
+}

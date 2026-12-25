@@ -13,6 +13,9 @@
   no `https` to `http` unless asked, method and content changed as RFC 9110 15.4 allows or requires.
 - `uri` module: a strict parser for `http` and `https` URIs (`HttpUri`, `Scheme`, `UriError`) and RFC 3986 section 5
   reference resolution (`resolve`, `HttpUri::join`).
+- `client::exchange_to`: after a sink failure the connection holds no response to take. **Behaviour change** to an
+  unreleased function: a response that had ended when the sink failed stayed for `poll_response`, its body holding
+  only the content the sink had not taken.
 - Additions only: nothing existing changes.
 
 ## Unreleased (0.2.0)

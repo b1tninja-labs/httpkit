@@ -123,7 +123,7 @@ fn deliver<W: Write + ?Sized>(connection: &mut ClientConnection, sink: &mut W) -
 /// # Errors
 ///
 /// [`StreamError::Exchange`] for what `exchange` refuses, [`StreamError::Sink`] for the sink's own
-/// failure. After a sink failure the connection is aborted.
+/// failure. After a sink failure the connection is aborted and holds no response to take.
 pub fn exchange_to<S: Read + Write + ?Sized, W: Write + ?Sized>(
     connection: &mut ClientConnection,
     stream: &mut S,
@@ -149,6 +149,9 @@ pub fn exchange_to<S: Read + Write + ?Sized, W: Write + ?Sized>(
     connection.body_cap = None;
     if let Some(e) = failure {
         connection.closing = true;
+        // A response that had ended is waiting with its earlier content gone to the sink: what is
+        // left is a short body, not a response (RFC 9112 section 8 paragraph 2).
+        connection.ready = None;
         return Err(StreamError::Sink(e));
     }
     let response = result?;

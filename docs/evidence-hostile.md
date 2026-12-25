@@ -261,3 +261,60 @@ middle and end. It passes on the sources from before the change as well as after
 | Id | What was broken | Result |
 |---|---|---|
 | V1 | `message::is_field_text_ascii` returns `is_field_text(b)`, dropping the `is_ascii` test | both tests fail (a value with U+00E9 is accepted) |
+
+## `exchange_to`, `Deadline`, `uri` and `redirect` reviewed adversarially, 2026-12-24
+
+Review of commits `db8a82a` and `2f31a65`. One defect was found and fixed.
+
+**A sink failure left a short response to take.** When the response had ended and the sink of `exchange_to` then failed,
+the connection was aborted but the response stayed in it, and `poll_response` returned it with `Content-Length: 10000`
+and only the content not yet written out, against the rule that a cut response is never a short body (RFC 9112 section 8).
+`a_sink_failure_leaves_no_short_response_to_take` (`tests/client_stream.rs`) failed before the fix, in all three
+framings.
+
+**Claims now held on every run.** `tests/hostile_shared_redirect/mod.rs` states what must hold of `uri` and `redirect`
+for any input: an accepted URI is one `RequestSpec::validate` takes, reads back as itself, has a lower-case host and no
+userinfo, and its `Host` value is read by `parse_authority` as the same port; `join` equals `resolve` followed by
+`parse`; a redirect that is not followed changes nothing; a followed one stays within the limit, does not go from
+`https` to `http` unless asked, keeps no secret across an origin and brings none back, leaves a request the client
+sends, and keeps method and content for `307` and `308`. `tests/hostile_redirect.rs` runs them over a seeded mutation
+corpus (100000 inputs each; also run once with 5000000 in release, no failure), and `fuzz/fuzz_targets/uri.rs` and
+`redirect.rs` run the same file under libFuzzer. The lock file of `fuzz/` still named `httpkit` 0.1.0 and was brought to
+0.2.0.
+
+Both new targets were run on Windows for 200 s each, built with nightly and the sanitizer flags passed by hand since
+`cargo fuzz` is not installed there: `uri` 519634 runs and `redirect` 91713, no finding.
+
+Mutation runs, each reverted afterwards, each failing a test named above:
+
+| What was broken | Failed |
+|---|---|
+| secrets kept across origins | `hostile_redirect_corpus` |
+| the `https` to `http` refusal removed | `hostile_redirect_corpus` |
+| `Host` kept on a hop | `hostile_redirect_corpus` |
+| `Upgrade` kept on a hop | `hostile_redirect_corpus` |
+| the redirect limit off by one | `hostile_redirect_corpus` |
+| the host not lower-cased | both corpus tests |
+| userinfo accepted and dropped | `hostile_uri_corpus` |
+| dot segments kept by `parse` | `hostile_uri_corpus` |
+| the scheme left out of `same_origin` | `hostile_redirect_corpus` |
+| the waiting response kept after a sink failure | `a_sink_failure_leaves_no_short_response_to_take` |
+
+**Read and found sound, by inspection.** The request target and `Host` of every `HttpUri` pass the client's own checks,
+and a `Location` with CR, LF, SP or a non-ASCII octet is refused, so a redirect adds nothing to a request head. Other
+spellings of a host (a trailing dot, another form of an IPv6 address) are other origins, so secrets are removed rather
+than kept. The cap of `exchange_to` is accepted at and refused one over in each framing, a chunk size is compared by
+subtraction and a `Content-Length` past 64 bits is over any cap. `Deadline` asks before every `read`, `write` and
+`flush`, and does not ask again once it has answered.
+
+**Left as they are, for the owner to decide.**
+
+* `POST` becomes `GET` on `301` and `302`.
+* `307` and `308` send the content to another origin unless the caller's predicate refuses.
+* Caller fields other than `Authorization`, `Cookie`, `Proxy-Authorization` and those named cross origins, `Referer` and
+  `Origin` among them (RFC 9110 section 15.4 says to consider removing where there are security implications).
+* `OPTIONS` redirected to a URI with an empty path and no query is sent as `OPTIONS /`, since `HttpUri` makes the path
+  `/`; RFC 9112 section 3.2.4 has `*` for a server as a whole, and RFC 9110 section 4.2.3 excepts `OPTIONS` from the
+  equivalence.
+* `Redirect` derives `Debug`, which prints the field values, credentials included.
+* A sink that panics and is caught leaves the connection in the middle of a response, part of its content gone.
