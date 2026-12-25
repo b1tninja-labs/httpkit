@@ -26,7 +26,7 @@
 use core::fmt;
 
 use crate::message::is_tchar;
-use crate::octets;
+use crate::{octets, redact};
 
 /// Limits applied while decoding. Exceeding one is an error, never a truncation.
 ///
@@ -155,12 +155,23 @@ impl fmt::Display for ChunkedError {
 impl core::error::Error for ChunkedError {}
 
 /// A trailer field, kept apart from the header section (RFC 9112 section 7.1.2 paragraph 3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TrailerField {
     /// The field name as received (case is not folded).
     pub name: String,
     /// The field value without leading or trailing whitespace.
     pub value: String,
+}
+
+/// A credential value is redacted.
+impl fmt::Debug for TrailerField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, value } = self;
+        f.debug_struct("TrailerField")
+            .field("name", &redact::name(name))
+            .field("value", &redact::value(name, value, &[]))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,7 +221,7 @@ enum State {
 /// let (used, progress) = d.feed(b"5\r\nhello\r\n0\r\n\r\nGET /", &mut body).unwrap();
 /// assert_eq!((progress, &body[..], used), (Progress::Done, &b"hello"[..], 15));
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ChunkedDecoder {
     limits: ChunkedLimits,
     state: State,
@@ -228,6 +239,44 @@ pub struct ChunkedDecoder {
     name: String,
     val: String,
     trailers: Vec<TrailerField>,
+}
+
+/// The trailer value being read is only counted.
+impl fmt::Debug for ChunkedDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            limits,
+            state,
+            failed,
+            value,
+            declared,
+            decoded,
+            line_len,
+            ext_total,
+            overhead,
+            trailer_total,
+            trailer_count,
+            name,
+            val,
+            trailers,
+        } = self;
+        f.debug_struct("ChunkedDecoder")
+            .field("limits", limits)
+            .field("state", state)
+            .field("failed", failed)
+            .field("value", value)
+            .field("declared", declared)
+            .field("decoded", decoded)
+            .field("line_len", line_len)
+            .field("ext_total", ext_total)
+            .field("overhead", overhead)
+            .field("trailer_total", trailer_total)
+            .field("trailer_count", trailer_count)
+            .field("name", name)
+            .field("val", &redact::Octets(val.len()))
+            .field("trailers", trailers)
+            .finish()
+    }
 }
 
 const fn hex_value(b: u8) -> Option<u8> {

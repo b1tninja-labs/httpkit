@@ -2,6 +2,8 @@
 
 use core::fmt;
 
+use crate::redact;
+
 /// The statuses this server can emit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -164,6 +166,7 @@ pub(crate) fn encode_status_head(
         let name_ok = !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
         let value_ok = v.bytes().all(crate::message::is_field_text_ascii);
         if !name_ok || !value_ok {
+            let (n, v) = (redact::name(n), redact::value(n, v, &[]));
             return Err(ResponseError(format!("{n}: {v:?}")));
         }
         out.push_str(n);

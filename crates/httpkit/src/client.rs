@@ -181,7 +181,7 @@ use std::io::{self, Read, Write};
 
 use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress};
 use crate::request::{Version, parse_authority, parse_content_length};
-use crate::{message, octets};
+use crate::{message, octets, redact};
 
 mod deadline;
 mod stream;
@@ -238,7 +238,7 @@ impl Default for ClientLimits {
 ///
 /// The client writes `Host` (first, RFC 9110 section 7.2 paragraph 4) and, when there is content
 /// or the method is `POST`, `PUT` or `PATCH`, `Content-Length` (section 8.6 paragraph 5).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct RequestSpec<'a> {
     /// The method, a token, case-sensitive (RFC 9112 section 3.1). `CONNECT` is refused: there is
     /// no tunnel.
@@ -258,6 +258,26 @@ pub struct RequestSpec<'a> {
     pub body: &'a [u8],
 }
 
+/// Credential fields, the query and any userinfo are redacted and the content is only counted.
+impl fmt::Debug for RequestSpec<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            method,
+            target,
+            host,
+            headers,
+            body,
+        } = self;
+        f.debug_struct("RequestSpec")
+            .field("method", method)
+            .field("target", &redact::uri(target))
+            .field("host", &redact::host(host))
+            .field("headers", &redact::Fields(headers, &[]))
+            .field("body", &redact::Octets(body.len()))
+            .finish()
+    }
+}
+
 impl RequestSpec<'_> {
     /// Checks everything [`ClientConnection::send_request`] would check of this request, without a
     /// connection and without sending.
@@ -272,7 +292,7 @@ impl RequestSpec<'_> {
 }
 
 /// A final response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     /// The version on the status line. A higher `HTTP/1.x` minor version is read, and reported, as
     /// `HTTP/1.1` (RFC 9110 section 2.5).
@@ -285,6 +305,24 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     /// The content. Chunked framing is removed; content codings are not.
     pub body: Vec<u8>,
+}
+
+/// Credential fields are redacted and the content is only counted.
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            version,
+            status,
+            headers,
+            body,
+        } = self;
+        f.debug_struct("Response")
+            .field("version", version)
+            .field("status", status)
+            .field("headers", &redact::Fields(headers, &[]))
+            .field("body", &redact::Octets(body.len()))
+            .finish()
+    }
 }
 
 impl Response {
@@ -415,7 +453,6 @@ enum Phase {
 }
 
 /// One client connection. See the [module documentation](self).
-#[derive(Debug)]
 pub struct ClientConnection {
     limits: ClientLimits,
     /// The request being written.
@@ -441,6 +478,46 @@ pub struct ClientConnection {
     body_cap: Option<u64>,
     /// Content of the current response already handed to a sink and no longer held.
     streamed: u64,
+}
+
+/// The buffered octets of the request and of the response head are only counted.
+impl fmt::Debug for ClientConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            limits,
+            out,
+            out_pos,
+            out_head,
+            head_request,
+            phase,
+            head,
+            interim,
+            started,
+            current,
+            ready,
+            closing,
+            failed,
+            body_cap,
+            streamed,
+        } = self;
+        f.debug_struct("ClientConnection")
+            .field("limits", limits)
+            .field("out", &redact::Octets(out.len()))
+            .field("out_pos", out_pos)
+            .field("out_head", out_head)
+            .field("head_request", head_request)
+            .field("phase", phase)
+            .field("head", &redact::Octets(head.len()))
+            .field("interim", interim)
+            .field("started", started)
+            .field("current", current)
+            .field("ready", ready)
+            .field("closing", closing)
+            .field("failed", failed)
+            .field("body_cap", body_cap)
+            .field("streamed", streamed)
+            .finish()
+    }
 }
 
 impl ClientConnection {

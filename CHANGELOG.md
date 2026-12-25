@@ -16,7 +16,13 @@
 - `client::exchange_to`: after a sink failure the connection holds no response to take. **Behaviour change** to an
   unreleased function: a response that had ended when the sink failed stayed for `poll_response`, its body holding
   only the content the sink had not taken.
-- Additions only: nothing existing changes.
+- `Debug` no longer prints what should not be logged: the values of credential fields (`Authorization`,
+  `Proxy-Authorization`, `Cookie`, `Set-Cookie` and common key fields, names compared without regard to case; for a
+  `Redirect` also those named to `sensitive_header`), the query, fragment and userinfo of targets and of `Location`,
+  `Content-Location` and `Referer`, and content and buffered octets, which are shown as a length. `ResponseError`, from
+  `encode_head`, redacts the same field values in its message. **Behaviour change** to output text only.
+  `HttpUri`'s `Display` is the URI itself and is unchanged.
+- Additions only to the public API: no item or trait implementation is removed.
 
 ## Unreleased (0.2.0)
 

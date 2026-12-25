@@ -43,6 +43,7 @@ mod message;
 mod octets;
 pub mod provider;
 pub mod range;
+mod redact;
 pub mod redirect;
 pub mod request;
 pub mod response;

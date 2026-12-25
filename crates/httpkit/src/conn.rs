@@ -105,11 +105,11 @@ use crate::chunked::{ChunkedDecoder, ChunkedError, ChunkedLimits, Progress, Trai
 use crate::chunked_out::{self, encode_chunk, encode_last_chunk, framing_for_unknown_length};
 use crate::date::format_http_date;
 use crate::lifecycle::{CloseReason, CloseStage, Deadline, DeadlineKind, Timeouts, deadline};
-use crate::octets;
 use crate::request::{
     Authority, Delimited, Limits, ParseError, Version, delimit_head, parse_parts,
 };
 use crate::response::{ResponseError, StatusLine, encode_status_head};
+use crate::{octets, redact};
 
 /// The first octet of a TLS record of content type `handshake(22)` (RFC 9846 section 5.1).
 const TLS_HANDSHAKE: u8 = 22;
@@ -176,7 +176,7 @@ pub enum RequestContent {
 }
 
 /// A request head.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RequestHead {
     /// The method token as received; methods are case-sensitive.
@@ -201,6 +201,36 @@ pub struct RequestHead {
     pub expects_continue: bool,
     /// What the program said at creation.
     pub transport: Transport,
+}
+
+/// Credential fields and the query are redacted.
+impl fmt::Debug for RequestHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            method,
+            version,
+            path,
+            query,
+            authority,
+            headers,
+            persistent,
+            content,
+            expects_continue,
+            transport,
+        } = self;
+        f.debug_struct("RequestHead")
+            .field("method", method)
+            .field("version", version)
+            .field("path", path)
+            .field("query", &query.as_ref().map(|_| redact::Hidden))
+            .field("authority", authority)
+            .field("headers", &redact::Fields(headers, &[]))
+            .field("persistent", persistent)
+            .field("content", content)
+            .field("expects_continue", expects_continue)
+            .field("transport", transport)
+            .finish()
+    }
 }
 
 impl RequestHead {
@@ -258,7 +288,6 @@ impl Failure {
 }
 
 /// What [`Connection::poll_event`] has to say.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum Event<'a> {
     /// A request begins.
@@ -271,14 +300,47 @@ pub enum Event<'a> {
     Failed(Failure),
 }
 
+/// A piece of content is only counted.
+impl fmt::Debug for Event<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Head(head) => f.debug_tuple("Head").field(head).finish(),
+            Self::Body(piece) => f
+                .debug_tuple("Body")
+                .field(&redact::Octets(piece.len()))
+                .finish(),
+            Self::End(trailers) => f.debug_tuple("End").field(trailers).finish(),
+            Self::Failed(failure) => f.debug_tuple("Failed").field(failure).finish(),
+        }
+    }
+}
+
 /// A final response. The connection adds `Content-Length` or `Transfer-Encoding`, `Connection`
 /// and `Date`, and chooses the reason phrase.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     status: u16,
     headers: Vec<(String, String)>,
     content: Vec<u8>,
     close: bool,
+}
+
+/// Credential fields are redacted and the content is only counted.
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            status,
+            headers,
+            content,
+            close,
+        } = self;
+        f.debug_struct("Response")
+            .field("status", status)
+            .field("headers", &redact::Fields(headers, &[]))
+            .field("content", &redact::Octets(content.len()))
+            .field("close", close)
+            .finish()
+    }
 }
 
 impl Response {
