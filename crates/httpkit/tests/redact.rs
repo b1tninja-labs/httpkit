@@ -284,3 +284,41 @@ fn response_error() {
     let error = encode_head(Status::Ok, &[("X-Note", "a\nb")]).unwrap_err();
     assert_eq!(error.0, "X-Note: \"a\\nb\"");
 }
+
+#[test]
+fn a_secret_name_with_any_stray_character_is_still_recognised() {
+    for name in [
+        "Cookie\0",
+        "\u{feff}Authorization",
+        "Authorization\u{7f}",
+        "\"Set-Cookie\"",
+        "X-Api-Key;",
+    ] {
+        let error = encode_head(Status::Ok, &[(name, "s3cr3t")]).unwrap_err();
+        debug(&error);
+        assert_clean(&error.to_string());
+    }
+}
+
+#[test]
+fn userinfo_in_a_host_field() {
+    let spec = RequestSpec {
+        method: "GET",
+        target: "/",
+        host: "example.org",
+        headers: &[("HOST", "u:s3cr3t@example.org")],
+        body: b"",
+    };
+    has(&debug(&spec), &["@example.org"]);
+}
+
+#[test]
+fn network_path_userinfo_behind_leading_whitespace() {
+    for value in [" //u:s3cr3t@h/x", "\t//u:s3cr3t@h/x"] {
+        let response = conn::Response::new(302).header("Location", value);
+        has(&debug(&response), &["@h/x"]);
+    }
+    let error = encode_head(Status::Ok, &[("Location", "\r\n//u:s3cr3t@h/x")]).unwrap_err();
+    debug(&error);
+    assert_clean(&error.to_string());
+}

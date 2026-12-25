@@ -6,6 +6,8 @@
 use core::fmt;
 use std::borrow::Cow;
 
+use crate::message::is_tchar;
+
 /// Fields whose whole value is a credential (RFC 9110 section 11, RFC 6265) or, by custom, a key.
 const SECRET: &[&str] = &[
     "authorization",
@@ -26,7 +28,9 @@ const HIDDEN: &str = "<redacted>";
 
 /// The field a name means, even one with something stuck to it that a check refused.
 fn key(name: &str) -> &str {
-    name.split(':').next().unwrap_or(name).trim()
+    name.split(|c: char| !u8::try_from(c).is_ok_and(is_tchar))
+        .find(|run| !run.is_empty())
+        .unwrap_or_default()
 }
 
 /// The name of a field. Nothing after a `:`, which no name may hold, is shown.
@@ -60,6 +64,8 @@ pub(crate) fn value<'a>(field: &str, value: &'a str, also: &[String]) -> Value<'
         Value::Hidden
     } else if URI_VALUED.iter().any(|s| is(s)) {
         Value::Shown(uri(value))
+    } else if is("host") {
+        Value::Shown(host(value))
     } else {
         Value::Shown(Cow::Borrowed(value))
     }
@@ -85,8 +91,9 @@ pub(crate) fn uri(text: &str) -> Cow<'_, str> {
     let cut = text.find(['?', '#']);
     let kept = cut.and_then(|at| text.get(..at)).unwrap_or(text);
     let mark = cut.and_then(|at| text.get(at..=at));
-    let start = if kept.starts_with("//") {
-        Some(2)
+    let bare = kept.trim_start();
+    let start = if bare.starts_with("//") {
+        Some(kept.len().saturating_sub(bare.len()).saturating_add(2))
     } else {
         kept.find("://").map(|at| at.saturating_add(3))
     };
