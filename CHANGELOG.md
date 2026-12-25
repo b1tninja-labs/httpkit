@@ -23,6 +23,8 @@
   `encode_head`, redacts the same field values in its message. **Behaviour change** to output text only.
   `HttpUri`'s `Display` is the URI itself and is unchanged.
 - Additions only to the public API: no item or trait implementation is removed.
+- `ResponseError` from `encode_head` escapes the field name it refused, so a name holding a line break or another
+  control character cannot add lines to a log.
 
 ## Unreleased (0.2.0)
 

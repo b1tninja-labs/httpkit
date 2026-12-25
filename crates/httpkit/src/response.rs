@@ -167,7 +167,8 @@ pub(crate) fn encode_status_head(
         let value_ok = v.bytes().all(crate::message::is_field_text_ascii);
         if !name_ok || !value_ok {
             let (n, v) = (redact::name(n), redact::value(n, v, &[]));
-            return Err(ResponseError(format!("{n}: {v:?}")));
+            // The refused name may hold anything, a line break included.
+            return Err(ResponseError(format!("{}: {v:?}", n.escape_debug())));
         }
         out.push_str(n);
         out.push_str(": ");

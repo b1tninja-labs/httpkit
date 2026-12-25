@@ -322,3 +322,18 @@ fn network_path_userinfo_behind_leading_whitespace() {
     debug(&error);
     assert_clean(&error.to_string());
 }
+
+#[test]
+fn a_refused_name_cannot_start_a_new_log_line() {
+    for name in [
+        "X\r\nforged: yes",
+        "X\nforged",
+        "X\u{2028}forged",
+        "X\u{1b}[2J",
+    ] {
+        let error = encode_head(Status::Ok, &[(name, "v")]).unwrap_err();
+        let shown = error.to_string();
+        let raw = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        assert!(!shown.contains(raw), "raw control character: {shown:?}");
+    }
+}
