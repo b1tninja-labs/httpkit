@@ -234,3 +234,50 @@ shown by the mutations below, each applied alone, run against both suites and re
 | M24, M25 | one hex digit after `%` accepted; a `//` path written without authority | caught |
 
 Not verified: no redirect from a third-party server; `follow` was run over `ClientConnection` with canned octets only.
+
+## The sink, the deadline and redirects over loopback (2026-12-24)
+
+`tests/client_loopback_features.rs` runs `exchange_to`, `Deadline` and `redirect::follow` over TCP on 127.0.0.1, on
+Windows 11. It takes the place of the "no run over TCP" notes of the two sections above; TLS is still not run.
+No fault was found in the library.
+
+* `exchange_to`: each framing whole, four responses on one kept connection and a fifth ending at the close; a length, a
+  chunk and a missing last chunk cut short (`Truncated`, the sink holding exactly the part); a reset during a
+  close-delimited body (an I/O error, not completion); one over the cap in each framing.
+* `Deadline`: a silent server is ended by the socket's time-out, and `passed` is then false even when the limit is by
+  then behind, since no later call is made; a dribbled head, a dribbled body and a slowly read request are ended by the
+  deadline; after it has passed nothing more reaches the server.
+* `redirect::follow`, two listeners, one connection each: the credentials and a named field do not reach the other
+  origin and do not return with the request to the first; the hop limit; a refused target is never connected to; method,
+  content, `Content-Type`, `Digest` and `Authorization` as the server receives them for 301, 302, 303, 307 and 308.
+
+Measured with `--release -- --ignored`, times from one run:
+
+| Body | Result |
+|---|---|
+| 536870915 octets, `Content-Length` | whole, 0.25 s |
+| 536870915 octets, 64 KiB chunks, default limits | whole, 0.23 s |
+| 536870915 octets, close-delimited | whole, 0.21 s |
+| 268427264 octets (32767 chunks of 8 KiB), default limits | whole |
+| 268427265 and 268435456 octets in 8 KiB chunks, default limits | `OverheadExceeded` |
+| 536870912 octets in 8 KiB chunks, `max_chunk_overhead` 524293 | whole, 0.95 s |
+
+Peak working set of the test process, client and server together, sampled every 20 ms: 5.4 MiB for the first three and
+5.6 MiB for the 8 KiB rows.
+
+Broken once, one at a time, then reverted:
+
+| Removed or changed | Failing tests |
+|---|---|
+| Credentials kept across origins | `credentials_go_to_their_own_origin_only_and_do_not_come_back`, `method_and_content_on_the_wire_follow_the_status` |
+| `Deadline::read` not checking the time | `a_deadline_ends_a_server_that_dribbles_a_head_or_a_body`, `a_deadline_ends_a_request_that_is_read_slowly` |
+| A connection reset taken as an orderly close | `a_reset_never_completes_a_close_delimited_body` |
+
+The second row first ran without end, the dribbling server having no limit of its own; it now stops after 500 octets.
+The stalled-server test first timed its limit from the connect and failed three times, with limits of 50 and 250 ms:
+`passed` was true, which takes a second read begun after the limit, so the first answer had been slow on a busy machine
+(inferred; thirty logged runs did not show it). The clock now starts when content reaches the sink.
+`Deadline::passed` returning true always fails that test.
+
+Not verified: TLS; a third-party server; Linux and macOS for this suite; a body over 4 GiB or a 32-bit target; a
+redirect from `https`. No mutation sweep was run.

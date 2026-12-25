@@ -78,7 +78,7 @@ fn deliver<W: Write + ?Sized>(connection: &mut ClientConnection, sink: &mut W) -
 /// receives more than `max_body` octets. The other limits hold as set on the connection. Note that
 /// [`ClientLimits::max_chunk_overhead`](super::ClientLimits::max_chunk_overhead) (256 KiB by
 /// default) is counted over the whole body, so a large chunked download needs it raised: with
-/// 8 KiB chunks the default allows about 250 MiB.
+/// 8 KiB chunks and plain size lines the default allows 32767 of them, 8 KiB less than 256 MiB.
 ///
 /// Memory does not grow with the body: what one read of at most 4096 octets decodes is written out
 /// before the next.

@@ -48,7 +48,10 @@ them limits time: see `client::exchange_with` and `ClientConnection::abort`.
 
 `client::exchange_to` takes a `u64` cap with the call, which takes the place of `max_body` for that exchange; at and one
 over are tested in `crates/httpkit/tests/client_stream.rs`. The other limits hold, `max_chunk_overhead` over the whole
-body: a large chunked download needs it raised (with 8 KiB chunks the default allows about 250 MiB).
+body: a large chunked download needs it raised. With 8 KiB chunks and plain size lines the default allows 32767 chunks,
+268427264 octets (256 MiB less 8 KiB): each costs 8 framing octets and the end of the body 5. With one chunk more, all
+256 MiB reach the sink and the exchange then fails. A server that writes extensions or leading zeros allows less
+(`client_loopback_features.rs`, ignored by default).
 
 A chunked body of very small chunks can reach `max_chunk_overhead` before `max_body`: one-octet chunks cost five framing
 octets each, so the default 262144 allows about 52000 of them.
