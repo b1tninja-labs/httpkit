@@ -14,7 +14,7 @@
 use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::{message, octets};
+use crate::{message, octets, redact};
 
 /// Size limits applied while parsing. Exceeding one is a refusal, never a truncation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +80,7 @@ pub struct Authority {
 }
 
 /// A parsed, validated request head.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     /// The method.
     pub method: Method,
@@ -98,6 +98,30 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     /// Whether the connection stays open after the response (RFC 9112 section 9.3).
     pub persistent: bool,
+}
+
+/// Credential fields and the query are redacted.
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            method,
+            version,
+            path,
+            query,
+            authority,
+            headers,
+            persistent,
+        } = self;
+        f.debug_struct("Request")
+            .field("method", method)
+            .field("version", version)
+            .field("path", path)
+            .field("query", &query.as_ref().map(|_| redact::Hidden))
+            .field("authority", authority)
+            .field("headers", &redact::Fields(headers, &[]))
+            .field("persistent", persistent)
+            .finish()
+    }
 }
 
 impl Request {

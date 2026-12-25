@@ -65,6 +65,7 @@
 use core::fmt;
 
 use crate::client::{RequestSpec, Response};
+use crate::redact;
 use crate::uri::{HttpUri, Scheme, UriError};
 
 /// What may be followed. Built from [`RedirectPolicy::new`], which gives the strict choices.
@@ -193,7 +194,7 @@ impl fmt::Display for RedirectError {
 impl core::error::Error for RedirectError {}
 
 /// One request and the redirects followed for it. See the [module documentation](self).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Redirect<'a> {
     policy: RedirectPolicy,
     method: &'a str,
@@ -201,6 +202,29 @@ pub struct Redirect<'a> {
     headers: Vec<(&'a str, &'a str)>,
     body: &'a [u8],
     followed: usize,
+}
+
+/// Credential fields, those named to [`RedirectPolicy::sensitive_header`] included, are redacted
+/// and the content is only counted.
+impl fmt::Debug for Redirect<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            policy,
+            method,
+            uri,
+            headers,
+            body,
+            followed,
+        } = self;
+        f.debug_struct("Redirect")
+            .field("policy", policy)
+            .field("method", method)
+            .field("uri", uri)
+            .field("headers", &redact::Fields(headers, &policy.sensitive))
+            .field("body", &redact::Octets(body.len()))
+            .field("followed", followed)
+            .finish()
+    }
 }
 
 impl<'a> Redirect<'a> {

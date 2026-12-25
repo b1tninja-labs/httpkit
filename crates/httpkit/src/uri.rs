@@ -18,6 +18,8 @@
 use core::fmt;
 use core::net::Ipv6Addr;
 
+use crate::redact;
+
 /// Why a URI reference or an `http` or `https` URI was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -313,7 +315,10 @@ impl Scheme {
 /// The scheme and host are held in lower case, the port is always known, an empty path is `/`
 /// (section 4.2.3 paragraph 4) and dot segments are removed. Percent-encodings are left as
 /// written: [`HttpUri::path`] is not decoded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` redacts the query and the fragment, which often carry tokens. `Display` is the URI
+/// itself and writes them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpUri {
     scheme: Scheme,
     host: String,
@@ -324,6 +329,29 @@ pub struct HttpUri {
     target: String,
     path_len: usize,
     fragment: Option<String>,
+}
+
+impl fmt::Debug for HttpUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            scheme,
+            host,
+            port,
+            authority,
+            target,
+            path_len,
+            fragment,
+        } = self;
+        f.debug_struct("HttpUri")
+            .field("scheme", scheme)
+            .field("host", host)
+            .field("port", port)
+            .field("authority", authority)
+            .field("target", &redact::uri(target))
+            .field("path_len", path_len)
+            .field("fragment", &fragment.as_ref().map(|_| redact::Hidden))
+            .finish()
+    }
 }
 
 impl HttpUri {

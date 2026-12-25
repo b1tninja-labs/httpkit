@@ -17,6 +17,8 @@ directory under `crates/`.
   `Response`.
 - Library code does not index, slice, add without saying what happens on overflow, `unwrap`, `assert!` or call `drain`,
   `copy_from_slice` or `split_at`; `src/octets.rs` has the slice operations that cannot panic (`tests/lint.rs`).
+- `src/redact.rs` decides what `Debug` shows of fields, targets and buffered octets. A type that holds any of them
+  writes its `Debug` with it, not by `derive`; `tests/redact.rs` holds that.
 - `src/message.rs` holds the byte classes of a message that the server parser, the client and the chunked decoder share
   (`tchar`, token, field-value text, with and without obs-text). It is private to the crate: a check of that kind is
   written there and called, not written again in `request.rs`, `client.rs` or `chunked.rs`.
