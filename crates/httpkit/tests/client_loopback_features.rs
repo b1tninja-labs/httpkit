@@ -391,6 +391,8 @@ fn the_default_chunk_overhead_allows_32767_chunks_of_8_kib() {
 // `Deadline`.
 
 /// An exchange through a deadline of `limit`, on a socket whose calls time out after `socket`.
+/// The limit starts at the first call on the stream: copying a large request beforehand can take
+/// longer than it, and then nothing would be sent.
 fn under_deadline(
     addr: SocketAddr,
     socket: Duration,
@@ -399,7 +401,10 @@ fn under_deadline(
 ) -> (io::Error, bool, Duration, u64) {
     let stream = timed(connect(addr), socket);
     let started = Instant::now();
-    let mut stream = Deadline::new(stream, move || started.elapsed() >= limit);
+    let mut end = None;
+    let mut stream = Deadline::new(stream, move || {
+        Instant::now() >= *end.get_or_insert_with(|| Instant::now() + limit)
+    });
     let mut connection = new_client();
     let mut sink = Check::new();
     let result = exchange_to(&mut connection, &mut stream, request, &mut sink, MIB);
