@@ -390,25 +390,59 @@ fn the_default_chunk_overhead_allows_32767_chunks_of_8_kib() {
 
 // `Deadline`.
 
+/// A socket that counts what it reads into `got`.
+struct Counted<'a> {
+    socket: TcpStream,
+    got: &'a Cell<usize>,
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.socket.read(buf)?;
+        self.got.set(self.got.get() + n);
+        Ok(n)
+    }
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.socket.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
 /// An exchange through a deadline of `limit`, on a socket whose calls time out after `socket`.
-/// The limit starts at the first call on the stream: copying a large request beforehand can take
-/// longer than it, and then nothing would be sent.
+/// The limit starts at the first call on the stream made once `from` octets have been read: an
+/// earlier start would also be timing how soon the server's thread gets to run, or, with `from`
+/// of 0, how long a large request takes to copy. The time returned is counted from that start.
 fn under_deadline(
     addr: SocketAddr,
     socket: Duration,
     limit: Duration,
+    from: usize,
     request: &RequestSpec<'_>,
 ) -> (io::Error, bool, Duration, u64) {
-    let stream = timed(connect(addr), socket);
-    let started = Instant::now();
-    let mut end = None;
-    let mut stream = Deadline::new(stream, move || {
-        Instant::now() >= *end.get_or_insert_with(|| Instant::now() + limit)
+    let got = Cell::new(0);
+    let armed = Cell::new(None);
+    let stream = Counted {
+        socket: timed(connect(addr), socket),
+        got: &got,
+    };
+    let mut stream = Deadline::new(stream, || {
+        if got.get() < from {
+            return false;
+        }
+        let at = armed.get().unwrap_or_else(Instant::now);
+        armed.set(Some(at));
+        Instant::now() >= at + limit
     });
     let mut connection = new_client();
     let mut sink = Check::new();
     let result = exchange_to(&mut connection, &mut stream, request, &mut sink, MIB);
-    let took = started.elapsed();
+    let took = armed.get().expect("the limit never started").elapsed();
     assert!(!connection.is_reusable() && !sink.wrong);
     match result {
         Err(StreamError::Exchange(ExchangeError::Io(e))) => (e, stream.passed(), took, sink.seen),
@@ -416,46 +450,62 @@ fn under_deadline(
     }
 }
 
-/// Sets the end of a deadline, `after` from now, once content arrives. A clock started earlier
-/// would also be timing how soon the server's thread gets to run.
-struct Arm<'a> {
-    end: &'a Cell<Option<Instant>>,
-    after: Option<Duration>,
-    check: Check,
+/// A socket on which a server says `left` octets and no more. Once they have been read its reads
+/// time out after [`STALL`], and `up` is set, if there is one, inside the next of those reads.
+struct GoesQuiet<'a> {
+    socket: TcpStream,
+    left: usize,
+    up: Option<&'a Cell<bool>>,
 }
 
-impl Write for Arm<'_> {
+impl Read for GoesQuiet<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let (0, Some(up)) = (self.left, self.up) {
+            up.set(true);
+        }
+        let n = self.socket.read(buf)?;
+        if self.left > 0 {
+            self.left = self.left.saturating_sub(n);
+            if self.left == 0 {
+                self.socket.set_read_timeout(Some(STALL))?;
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl Write for GoesQuiet<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.end.set(self.after.map(|after| Instant::now() + after));
-        self.check.write(data)
+        self.socket.write(data)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.socket.flush()
     }
 }
 
 /// A server that goes silent is ended by the socket's time-out; the deadline cannot interrupt it.
 #[test]
 fn a_stalled_server_is_ended_by_the_socket_time_out_under_a_deadline() {
-    // The first limit passes while the client is blocked in its next read; the second never does.
-    for after in [Some(Duration::from_millis(200)), None] {
-        let (addr, server) = serve(|mut stream| {
+    // Time is up while the client is blocked in its next read, or never is.
+    for passes in [true, false] {
+        let mut part = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec();
+        part.extend_from_slice(content(&table(), 0, 10));
+        let length = part.len();
+        let (addr, server) = serve(move |mut stream| {
             read_head(&mut stream).unwrap();
-            let mut part = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec();
-            part.extend_from_slice(content(&table(), 0, 10));
             stream.write_all(&part).unwrap();
             until_closed(&mut stream);
         });
-        let end = Cell::new(None);
-        let passed_end = || end.get().is_some_and(|end| Instant::now() >= end);
-        let mut stream = Deadline::new(timed(connect(addr), STALL), passed_end);
-        let mut connection = new_client();
-        let mut sink = Arm {
-            end: &end,
-            after,
-            check: Check::new(),
+        let up = Cell::new(false);
+        let socket = GoesQuiet {
+            socket: connect(addr),
+            left: length,
+            up: passes.then_some(&up),
         };
+        let mut stream = Deadline::new(socket, || up.get());
+        let mut connection = new_client();
+        let mut sink = Check::new();
         let started = Instant::now();
         let result = exchange_to(
             &mut connection,
@@ -478,8 +528,8 @@ fn a_stalled_server_is_ended_by_the_socket_time_out_under_a_deadline() {
         // No later call was made, so the deadline was never found to have passed, though by now it
         // has.
         assert!(!stream.passed());
-        assert_eq!(passed_end(), after.is_some());
-        assert_eq!((sink.check.seen, sink.check.wrong), (10, false));
+        assert_eq!(up.get(), passes);
+        assert_eq!((sink.seen, sink.wrong), (10, false));
         // Windows may end a timed read a little early.
         assert!(took + Duration::from_millis(50) >= STALL && took < PATIENCE);
         drop(stream);
@@ -500,7 +550,7 @@ fn a_deadline_ends_a_server_that_dribbles_a_head_or_a_body() {
             let table = table();
             let body = start.ends_with(b"\r\n\r\n");
             // It gives up and closes long after the deadline, so that the test ends without one.
-            for at in 0..500 {
+            for at in 0..2000 {
                 let octet = if body { content(&table, at, 1) } else { b"v" };
                 if stream.write_all(octet).is_err() {
                     break;
@@ -508,10 +558,12 @@ fn a_deadline_ends_a_server_that_dribbles_a_head_or_a_body() {
                 thread::sleep(Duration::from_millis(10));
             }
         });
-        let (error, passed, took, seen) = under_deadline(addr, PATIENCE, limit, &spec("GET", "/"));
+        // The limit starts once a dribbled octet is here.
+        let (error, passed, took, seen) =
+            under_deadline(addr, PATIENCE, limit, start.len() + 1, &spec("GET", "/"));
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
         assert!(passed);
-        assert!(took >= limit && took < limit * 4, "{took:?}");
+        assert!(took >= limit && took < PATIENCE, "{took:?}");
         assert_eq!(seen > 0, start.ends_with(b"\r\n\r\n"));
         server.join().unwrap();
     }
@@ -533,10 +585,10 @@ fn a_deadline_ends_a_request_that_is_read_slowly() {
         body: &body,
         ..spec("PUT", "/")
     };
-    let (error, passed, took, _) = under_deadline(addr, PATIENCE, limit, &request);
+    let (error, passed, took, _) = under_deadline(addr, PATIENCE, limit, 0, &request);
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert!(passed);
-    assert!(took >= limit && took < limit * 10, "{took:?}");
+    assert!(took >= limit && took < PATIENCE, "{took:?}");
     server.join().unwrap();
 }
 

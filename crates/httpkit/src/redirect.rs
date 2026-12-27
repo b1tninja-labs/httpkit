@@ -105,6 +105,10 @@ impl RedirectPolicy {
     }
 
     /// A further field to remove when the origin changes, such as one carrying an API key.
+    ///
+    /// Its value is redacted when the [`Redirect`] is printed with `{:?}`. It is **not** redacted
+    /// when the [`RequestSpec`] of [`Redirect::spec`] is printed: that type knows only the
+    /// standard credential fields, not the names given here.
     #[must_use]
     pub fn sensitive_header(mut self, name: &str) -> Self {
         self.sensitive.push(name.to_owned());
@@ -205,7 +209,7 @@ pub struct Redirect<'a> {
 }
 
 /// Credential fields, those named to [`RedirectPolicy::sensitive_header`] included, are redacted
-/// and the content is only counted.
+/// and the content is only counted. Printing [`Redirect::spec`] does not redact the named fields.
 impl fmt::Debug for Redirect<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
@@ -249,6 +253,9 @@ impl<'a> Redirect<'a> {
     }
 
     /// The request to send now.
+    ///
+    /// Printed with `{:?}`, it redacts the standard credential fields only: the values of fields
+    /// named to [`RedirectPolicy::sensitive_header`] are shown. Print the [`Redirect`] instead.
     #[must_use]
     pub fn spec(&self) -> RequestSpec<'_> {
         RequestSpec {

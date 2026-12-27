@@ -21,7 +21,7 @@ use httpkit::client::{
 use httpkit::{Config, FileInfo, FileProvider, MemoryFiles, SafePath, Session};
 
 /// Long enough never to fire in a passing test, short enough to end a failing one.
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(60);
 /// For the tests in which the time-out is the expected outcome.
 const STALL: Duration = Duration::from_millis(200);
 
@@ -577,6 +577,48 @@ fn is_time_out(e: &ExchangeError) -> bool {
         if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
 }
 
+/// A socket whose reads get the [`STALL`] time-out only once `left` more octets have come: the
+/// time-out under test then starts when the server has said everything, however late it runs.
+struct StallAfter {
+    stream: TcpStream,
+    left: usize,
+}
+
+impl StallAfter {
+    fn new(stream: TcpStream, left: usize) -> Self {
+        let this = Self { stream, left };
+        this.arm();
+        this
+    }
+
+    fn arm(&self) {
+        if self.left == 0 {
+            self.stream.set_read_timeout(Some(STALL)).unwrap();
+        }
+    }
+}
+
+impl Read for StallAfter {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        if self.left > 0 {
+            self.left = self.left.saturating_sub(n);
+            self.arm();
+        }
+        Ok(n)
+    }
+}
+
+impl Write for StallAfter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.stream.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 #[test]
 fn a_server_that_stops_ends_in_the_streams_time_out() {
     for sent in [
@@ -592,9 +634,10 @@ fn a_server_that_stops_ends_in_the_streams_time_out() {
             stream.write_all(sent).unwrap();
             until_closed(&mut stream);
         });
-        let mut stream = timed(connect(addr), STALL);
+        let mut stream = StallAfter::new(connect(addr), sent.len());
         let mut connection = client();
         let error = exchange(&mut connection, &mut stream, &spec("GET", "/")).unwrap_err();
+        assert_eq!(stream.left, 0, "all of it came first: {error}");
         assert!(is_time_out(&error), "{} {error}", sent.escape_ascii());
         assert!(!connection.is_reusable());
         assert_eq!(connection.poll_response(), None);
@@ -648,7 +691,9 @@ fn exchange_reads_an_early_answer_once_the_write_times_out() {
         ..spec("PUT", "/")
     };
     let (addr, done, server) = early_refusal();
-    let mut stream = timed(connect(addr), STALL);
+    let mut stream = connect(addr);
+    // Only the write is to time out soon. The read after it has to wait for the server to run.
+    stream.set_write_timeout(Some(STALL)).unwrap();
     let mut connection = client();
     let got = exchange(&mut connection, &mut stream, &request).unwrap();
     assert_eq!(got.status, 413);

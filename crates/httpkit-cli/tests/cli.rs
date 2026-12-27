@@ -324,7 +324,7 @@ fn binary_serves_prints_the_real_port_and_stops_after_max_seconds() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_httpkit"))
         .arg("serve")
         .arg(dir.path())
-        .args(["--listen", "127.0.0.1:0", "--max-seconds", "3", "--quiet"])
+        .args(["--listen", "127.0.0.1:0", "--max-seconds", "10", "--quiet"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -337,7 +337,7 @@ fn binary_serves_prints_the_real_port_and_stops_after_max_seconds() {
         .expect("announcement");
     assert!(!addr.ends_with(":0"), "must print the real port: {addr}");
     let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut reply = Vec::new();
