@@ -373,7 +373,50 @@ Two things it does not do showed up:
   head in hand) is a design choice, not made here.
 
 Not verified: TLS; macOS; Go and Linux curl against a Windows process (both ends ran inside WSL2); Perl's
-`HTTP::Daemon` and `HTTP::Tiny`, installed with Git and not tried; `Session` against a third-party client; a body over
+`HTTP::Daemon` and `HTTP::Tiny`, installed with Git and not tried; `Session` against a third-party client (since done, see the next section); a body over
 8 MiB as a success; HTTP/1.0 servers; request pipelining from any other client; time limits of `conn` (`on_time` is not
 driven by the harness). One earlier full run on a loaded machine had three client suites (Kestrel, Java, Node) fail at
 `TcpStream::connect` to the peer; the error was not captured and it did not recur.
+
+## `httpkit serve` against third-party clients (2026-12-27)
+
+`crates/httpkit-cli/tests/interop.rs` and the client programs in `tests/interop/`. Every test is `#[ignore]`d. The built
+`httpkit serve` binary, and so `Session` over `DirProvider`, is started on `127.0.0.1:0` over a fresh temporary
+directory. Beside the served directory are marker files that no response may contain, and inside it a junction that
+leads to one of them.
+
+```text
+cargo test -p httpkit-cli --test interop -- --ignored --test-threads=1
+```
+
+Run on Windows 11 (build 26300), every peer passed:
+
+| Peer | Version | Cases |
+|---|---|---|
+| curl | 8.23.0 (`System32`), and 8.19.0 (Git, by `HTTPKIT_CURL`) | GET, HEAD, `-r`, `-C -`, `--etag-compare`, `-z`, `-R`, keep-alive by `num_connects`, HTTP/1.0 keep-alive, `OPTIONS *`, refusals, a 4 MiB `-T` with and without `Expect`, hostile paths with `--path-as-is` |
+| Python `http.client` and `urllib` | 3.14.3 | the shared list: GET, HEAD, names, ranges, resume, 416, conditionals, `OPTIONS`, refusals, hostile paths |
+| Node `http` and `fetch` | 25.9.0 | the shared list, and `fetch` |
+| `java.net.http.HttpClient` | 26.0.1 | the shared list; 36 of the hostile paths fit in a `URI` |
+| .NET `HttpClient` | SDK 10.0.403 | the shared list; hostile paths as written and as `Uri` rewrites them |
+| Windows PowerShell `HttpWebRequest`, `Invoke-WebRequest` | 5.1.26100 | the shared list; hostile paths as .NET Framework rewrites them |
+| BITS (`Start-BitsTransfer`) | of the same Windows | download, an empty file, a name with a space, two 404s |
+
+Every client but BITS has its first four requests checked against the server's log for one connection. BITS sends
+`HEAD`, then a `GET` of the whole file (none for the empty file), and the log showed one connection for all its jobs.
+
+With the containment check of `DirProvider::locate` removed, the curl, Python and Node tests failed, each showing the
+marker fetched through the junction. The check was then restored.
+
+No defect was found in the library or the CLI. What a user of these clients will see, all of it as designed:
+
+* **A resume that sends `If-Range` starts over.** `DirProvider`'s entity tag and date are weak, and `If-Range` needs a
+  strong validator (RFC 9110 section 13.1.5), so the answer is `200` with the whole file, whichever of the two the
+  client echoes. `Range` alone (`curl -C -`, `AddRange`) resumes with `206`.
+* **`If-Match` with the server's own tag is `412`**, for the same reason.
+* `curl -C -` on a complete file gets `416` with `Content-Range: bytes */LENGTH` and exits successfully.
+* **Names are matched as the volume matches them**: `/INSIDE.TXT` returns `inside.txt` on NTFS. `sandbox` documents
+  case collisions as not defended.
+
+Not verified: 8.3 short names (the test volume generates none); a file symbolic link (needs a privilege; only a junction
+was made); Linux and macOS; a browser; any client under WSL, whose network does not reach the Windows loopback address
+as configured here; `Invoke-WebRequest -Resume` (PowerShell 7 is not installed); the server's time limits.
