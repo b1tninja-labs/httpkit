@@ -24,7 +24,7 @@ No item or trait implementation of 0.2.0 is removed; a program that builds again
   over the next absolute target, and method and content changed as RFC 9110 15.4 allows or requires. When the origin
   changes, `Authorization`, `Cookie`, `Proxy-Authorization`, common key fields such as `X-API-Key`, `Referer`,
   `Origin` and the fields the caller names are removed. No `https` to `http`, and no content to another origin, unless
-  the policy says so.
+  the policy says so. `Step` is `#[non_exhaustive]`.
 - `uri` module: a strict parser for `http` and `https` URIs (`HttpUri`, `Scheme`, `UriError`) and RFC 3986 section 5
   reference resolution (`resolve`, `HttpUri::join`). `HttpUri`'s `Display` is the whole URI, query included.
 

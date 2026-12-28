@@ -174,6 +174,18 @@ impl<'a> NextHop<'a> {
 }
 
 /// What a response means for the request.
+///
+/// A later release may add an outcome, so a `match` outside this crate needs a wildcard arm:
+///
+/// ```compile_fail,E0004
+/// fn name(step: httpkit::redirect::Step) -> &'static str {
+///     match step {
+///         httpkit::redirect::Step::Final => "final",
+///         httpkit::redirect::Step::Follow => "follow",
+///     }
+/// }
+/// ```
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// The response is the final one; nothing was changed.
