@@ -11,7 +11,8 @@
   `NextHop`, `RedirectError`), and `follow` over a closure that performs one exchange. A hop limit, a caller predicate
   over the next absolute target, `Authorization`, `Cookie`,
   `Proxy-Authorization`, common key fields such as `X-API-Key`, `Referer` and `Origin` removed when the origin changes,
-  no `https` to `http` unless asked, method and content changed as RFC 9110 15.4 allows or requires.
+  no `https` to `http` unless asked, method and content changed as RFC 9110 15.4 allows or requires. Content is not sent to another origin
+  unless `RedirectPolicy::allow_cross_origin_content` says so (`RedirectError::CrossOriginContent`).
 - `uri` module: a strict parser for `http` and `https` URIs (`HttpUri`, `Scheme`, `UriError`) and RFC 3986 section 5
   reference resolution (`resolve`, `HttpUri::join`).
 - `client::exchange_to`: after a sink failure the connection holds no response to take. **Behaviour change** to an

@@ -773,7 +773,8 @@ fn a_refused_target_is_never_connected_to() {
     let (b, b_listener) = listen();
     let (log, server) = origin(a_listener, move |_| (307, Some(format!("http://{b}/x"))));
     let mut redirect = Redirect::new(
-        RedirectPolicy::new(3),
+        // The policy would carry the content there, so only the predicate stands in the way.
+        RedirectPolicy::new(3).allow_cross_origin_content(),
         "POST",
         start(a, "/"),
         &[],
@@ -834,8 +835,8 @@ fn method_and_content_on_the_wire_follow_the_status() {
             };
             let (a_log, a_server) = origin(a_listener, route);
             let b_side = other.map(|(_, l)| origin(l, |_| (200, None)));
-            let mut redirect =
-                Redirect::new(RedirectPolicy::new(1), first, start(a, "/"), &headers, body);
+            let policy = RedirectPolicy::new(1).allow_cross_origin_content();
+            let mut redirect = Redirect::new(policy, first, start(a, "/"), &headers, body);
             assert_eq!(
                 follow_over_tcp(&mut redirect, |_| true).unwrap().status,
                 200

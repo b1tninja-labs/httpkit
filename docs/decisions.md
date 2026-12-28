@@ -38,6 +38,9 @@ unreleased.
 
 ## 3. Should a 307 or 308 redirect to another origin resend the request body without being asked?
 
+**Decided 2026-12-27 by the owner: (b), and built, for every status that keeps the body.** The text below describes the
+state before the change.
+
 It does today. The caller's predicate is told both facts and can refuse, but a predicate that returns `true` sends the body
 to whatever `Location` names.
 

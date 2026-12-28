@@ -29,8 +29,10 @@ fn location(value: &str) -> Vec<(String, String)> {
     vec![("location".to_owned(), value.to_owned())]
 }
 
+/// Content may cross origins here: these tests are about what happens to it when it does.
 fn start<'a>(method: &'a str, from: &str) -> Redirect<'a> {
-    Redirect::new(RedirectPolicy::new(5), method, uri(from), HEADERS, b"body")
+    let policy = RedirectPolicy::new(5).allow_cross_origin_content();
+    Redirect::new(policy, method, uri(from), HEADERS, b"body")
 }
 
 fn names<'a>(spec: &RequestSpec<'a>) -> Vec<&'a str> {
@@ -289,7 +291,8 @@ fn follow_drives_the_callers_exchange_to_the_final_response() {
     let mut wire = Vec::new();
     let headers = [("Authorization", "a")];
     let start = uri("https://example.org/a");
-    let mut redirect = Redirect::new(RedirectPolicy::new(2), "POST", start, &headers, b"hi");
+    let policy = RedirectPolicy::new(2).allow_cross_origin_content();
+    let mut redirect = Redirect::new(policy, "POST", start, &headers, b"hi");
     let response = follow(&mut redirect, yes, |target, spec| {
         let (sent, response) = canned(spec, answers[seen.len()]);
         seen.push(target.to_string());
@@ -363,5 +366,30 @@ fn key_fields_referer_and_origin_go_no_further_than_their_origin() {
         for name in fields {
             assert_eq!(names(&redirect.spec()).contains(&name), same, "{to} {name}");
         }
+    }
+}
+
+#[test]
+fn content_does_not_cross_an_origin_unasked() {
+    for (method, status) in [("POST", 307), ("POST", 308), ("PUT", 301), ("PUT", 302)] {
+        let policy = RedirectPolicy::new(5);
+        let mut redirect = Redirect::new(policy, method, uri("http://h/a"), &[], b"hi");
+        let result = redirect.on_response(status, &location("http://o/b"), yes);
+        assert_eq!(
+            result,
+            Err(RedirectError::CrossOriginContent),
+            "{method} {status}"
+        );
+        assert_eq!(redirect.spec().body, b"hi", "nothing changed");
+
+        // The same origin needs no leave.
+        redirect.on_response(status, &location("/b"), yes).unwrap();
+
+        let policy = RedirectPolicy::new(1).allow_cross_origin_content();
+        let mut allowed = Redirect::new(policy, method, uri("http://h/a"), &[], b"hi");
+        allowed
+            .on_response(status, &location("http://o/b"), yes)
+            .unwrap();
+        assert_eq!(allowed.spec().body, b"hi");
     }
 }

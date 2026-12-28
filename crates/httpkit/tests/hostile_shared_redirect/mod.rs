@@ -118,6 +118,10 @@ pub fn redirect(data: &[u8]) {
     if downgrade {
         rules = rules.allow_https_to_http();
     }
+    let carries = policy & 0x80 != 0;
+    if carries {
+        rules = rules.allow_cross_origin_content();
+    }
     let mut redirect = Redirect::new(rules, method, start, HEADERS, b"body");
 
     for line in rest.split(|&b| b == b'\n') {
@@ -130,7 +134,15 @@ pub fn redirect(data: &[u8]) {
             .split('\t')
             .map(|v| ("location".to_owned(), v.to_owned()))
             .collect();
-        step(&mut redirect, status, &fields, answer, downgrade, max);
+        step(
+            &mut redirect,
+            status,
+            &fields,
+            answer,
+            downgrade,
+            carries,
+            max,
+        );
     }
 }
 
@@ -145,6 +157,7 @@ fn step(
     fields: &[(String, String)],
     answer: bool,
     downgrade: bool,
+    carries: bool,
     max: usize,
 ) {
     let from = redirect.uri().clone();
@@ -194,6 +207,7 @@ fn step(
         let held = headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
         assert_eq!(named(name), held && !cross, "{name} {from} {to}");
     }
+    assert!(carries || !cross || after.body.is_empty(), "{from} {to}");
     assert!(after.method == method || after.method == "GET");
     assert!(after.body == body || after.body.is_empty());
     if matches!(status, 307 | 308) {

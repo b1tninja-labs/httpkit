@@ -60,9 +60,10 @@
 //!   [`RedirectPolicy::sensitive_header`] are removed, and do not come back.
 //!
 //! A redirect can ask for an unsafe request to be repeated elsewhere, with its content (section
-//! 15.4 paragraph 4 asks for care). The predicate is shown the method, whether there is content
-//! and whether the origin changes, and can refuse. Section 15.4 paragraph 7 asks a client to stop
-//! cycles: the limit of [`RedirectPolicy::new`] does that.
+//! 15.4 paragraph 4 asks for care). Content is not sent to another origin unless
+//! [`RedirectPolicy::allow_cross_origin_content`] says so. The predicate is shown the method,
+//! whether there is content and whether the origin changes, and can refuse. Section 15.4
+//! paragraph 7 asks a client to stop cycles: the limit of [`RedirectPolicy::new`] does that.
 
 use core::fmt;
 
@@ -75,18 +76,21 @@ use crate::uri::{HttpUri, Scheme, UriError};
 pub struct RedirectPolicy {
     max_redirects: usize,
     https_to_http: bool,
+    cross_origin_content: bool,
     max_uri: usize,
     sensitive: Vec<String>,
 }
 
 impl RedirectPolicy {
-    /// At most `max_redirects` redirects (zero follows none), never from `https` to `http`, URIs of
-    /// at most 8000 octets (the least RFC 9110 section 4.1 paragraph 5 recommends supporting).
+    /// At most `max_redirects` redirects (zero follows none), never from `https` to `http`, no
+    /// content to another origin, URIs of at most 8000 octets (the least RFC 9110 section 4.1
+    /// paragraph 5 recommends supporting).
     #[must_use]
     pub const fn new(max_redirects: usize) -> Self {
         Self {
             max_redirects,
             https_to_http: false,
+            cross_origin_content: false,
             max_uri: 8000,
             sensitive: Vec::new(),
         }
@@ -96,6 +100,14 @@ impl RedirectPolicy {
     #[must_use]
     pub fn allow_https_to_http(mut self) -> Self {
         self.https_to_http = true;
+        self
+    }
+
+    /// Also sends the request's content to another origin, when the status keeps it: `307`,
+    /// `308`, and `301` or `302` for a method other than `POST`.
+    #[must_use]
+    pub fn allow_cross_origin_content(mut self) -> Self {
+        self.cross_origin_content = true;
         self
     }
 
@@ -182,6 +194,8 @@ pub enum RedirectError {
     Location(UriError),
     /// From `https` to `http`.
     Downgrade,
+    /// The content would go to another origin, and the policy does not say it may.
+    CrossOriginContent,
     /// The caller's predicate said no.
     Refused,
 }
@@ -193,6 +207,9 @@ impl fmt::Display for RedirectError {
             Self::MultipleLocation => f.write_str("more than one Location field"),
             Self::Location(e) => write!(f, "unusable Location: {e}"),
             Self::Downgrade => f.write_str("redirect from https to http refused"),
+            Self::CrossOriginContent => {
+                f.write_str("redirect would send the content to another origin")
+            }
             Self::Refused => f.write_str("redirect refused by the caller"),
         }
     }
@@ -333,6 +350,9 @@ impl<'a> Redirect<'a> {
         let method = if to_get { "GET" } else { self.method };
         let body: &[u8] = if to_get { &[] } else { self.body };
         let cross_origin = !self.uri.same_origin(&next);
+        if cross_origin && !body.is_empty() && !self.policy.cross_origin_content {
+            return Err(RedirectError::CrossOriginContent);
+        }
         let hop = NextHop {
             uri: &next,
             method,
