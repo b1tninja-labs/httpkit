@@ -54,8 +54,10 @@
 //!   `Transfer-Encoding` and `Upgrade` are removed;
 //! * when the content is dropped, so are every `Content-*` field, `Digest`, `Repr-Digest`,
 //!   `Last-Modified` and `Expect`;
-//! * when the origin (section 4.3.1) changes, `Authorization`, `Cookie`, `Proxy-Authorization` and
-//!   the fields named with [`RedirectPolicy::sensitive_header`] are removed, and do not come back.
+//! * when the origin (section 4.3.1) changes, `Authorization`, `Cookie`, `Proxy-Authorization`,
+//!   `Set-Cookie`, the common key fields (`X-API-Key`, `API-Key`, `X-Auth-Token`, `X-CSRF-Token`,
+//!   `X-Amz-Security-Token`), `Referer`, `Origin` and the fields named with
+//!   [`RedirectPolicy::sensitive_header`] are removed, and do not come back.
 //!
 //! A redirect can ask for an unsafe request to be repeated elsewhere, with its content (section
 //! 15.4 paragraph 4 asks for care). The predicate is shown the method, whether there is content
@@ -104,7 +106,8 @@ impl RedirectPolicy {
         self
     }
 
-    /// A further field to remove when the origin changes, such as one carrying an API key.
+    /// A further field to remove when the origin changes, such as one carrying a key under a name
+    /// of your own.
     ///
     /// Its value is redacted when the [`Redirect`] is printed with `{:?}`. It is **not** redacted
     /// when the [`RequestSpec`] of [`Redirect::spec`] is printed: that type knows only the
@@ -359,9 +362,11 @@ impl<'a> Redirect<'a> {
                 || ["digest", "repr-digest", "last-modified", "expect"]
                     .into_iter()
                     .any(is);
-            let secret = ["authorization", "cookie", "proxy-authorization"]
-                .into_iter()
-                .any(is)
+            // What is secret in a log is secret from another origin. `Referer` and `Origin` say
+            // where the request came from (RFC 9110 section 15.4 paragraph 6).
+            let secret = redact::SECRET.iter().any(|s| is(s))
+                || is("referer")
+                || is("origin")
                 || sensitive.iter().any(|s| is(s));
             !(of_the_connection || to_get && of_the_content || cross_origin && secret)
         });

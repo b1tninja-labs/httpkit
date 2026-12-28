@@ -343,3 +343,25 @@ fn follow_returns_the_callers_error_and_the_response_it_would_not_follow() {
     }
     assert_eq!(calls, 1);
 }
+
+#[test]
+fn key_fields_referer_and_origin_go_no_further_than_their_origin() {
+    let fields = [
+        "X-API-Key",
+        "Api-Key",
+        "x-auth-token",
+        "X-CSRF-TOKEN",
+        "X-Amz-Security-Token",
+        "Referer",
+        "ORIGIN",
+    ];
+    let headers: Vec<(&str, &str)> = fields.iter().map(|name| (*name, "v")).collect();
+    for (to, same) in [("/b", true), ("//other/b", false), ("https://h/b", false)] {
+        let policy = RedirectPolicy::new(1);
+        let mut redirect = Redirect::new(policy, "GET", uri("http://h/a"), &headers, b"");
+        redirect.on_response(307, &location(to), yes).unwrap();
+        for name in fields {
+            assert_eq!(names(&redirect.spec()).contains(&name), same, "{to} {name}");
+        }
+    }
+}

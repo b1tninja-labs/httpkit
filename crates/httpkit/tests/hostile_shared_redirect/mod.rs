@@ -75,7 +75,15 @@ const STARTS: [&str; 4] = [
 ];
 const METHODS: [&str; 5] = ["GET", "HEAD", "POST", "PUT", "OPTIONS"];
 const STATUSES: [u16; 8] = [301, 302, 303, 307, 308, 300, 200, 304];
-const SECRETS: [&str; 4] = ["authorization", "cookie", "proxy-authorization", "x-key"];
+const SECRETS: [&str; 7] = [
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-key",
+    "x-api-key",
+    "referer",
+    "origin",
+];
 const HEADERS: &[(&str, &str)] = &[
     // Refused by the client on the first request, and gone from every later one.
     ("hOst", "old.example"),

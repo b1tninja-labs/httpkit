@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use crate::message::is_tchar;
 
 /// Fields whose whole value is a credential (RFC 9110 section 11, RFC 6265) or, by custom, a key.
-const SECRET: &[&str] = &[
+pub(crate) const SECRET: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "cookie",

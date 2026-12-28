@@ -8,6 +8,8 @@ One fact changes several older documents: **httpkit 0.2.0 is already on crates.i
 
 ## 1. When a redirect goes to another origin, which of the caller's header fields should be dropped?
 
+**Decided 2026-12-27 by the owner: (c), and built.** The text below describes the state before the change.
+
 Today only `Authorization`, `Cookie`, `Proxy-Authorization` and names the caller lists are dropped. `Referer` and `Origin`
 go along. So do `X-API-Key`, `API-Key`, `X-Auth-Token`, `X-CSRF-Token` and `X-Amz-Security-Token`, which the crate treats as
 secrets when printing but forwards to the new origin.
