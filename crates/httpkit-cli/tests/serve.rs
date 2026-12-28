@@ -6,9 +6,10 @@ use std::io::Read;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use common::{fixture_dir, pattern, start};
+use common::{PATIENCE, fixture_dir, pattern, start};
 
-const SECOND: Duration = Duration::from_secs(1);
+/// A time limit of the server's that must play no part in a test.
+const NEVER: Duration = Duration::from_secs(600);
 
 #[test]
 fn get_serves_a_file() {
@@ -152,7 +153,7 @@ fn pipelined_requests_are_answered_in_order() {
     let last = c.response(false);
     assert_eq!(last.body, b"in sub\n");
     assert_eq!(last.header("connection").as_deref(), Some("close"));
-    c.expect_closed(5 * SECOND);
+    c.expect_closed(PATIENCE);
 }
 
 #[test]
@@ -164,7 +165,7 @@ fn connection_close_closes_after_the_response() {
     let r = c.response(false);
     assert_eq!(r.status, 200);
     assert_eq!(r.header("connection").as_deref(), Some("close"));
-    c.expect_closed(5 * SECOND);
+    c.expect_closed(PATIENCE);
 }
 
 #[test]
@@ -202,7 +203,7 @@ fn hostile_requests_get_the_librarys_refusal_and_a_close() {
         let r = c.response(false);
         assert_eq!(r.status, status, "{name}");
         assert_eq!(r.header("connection").as_deref(), Some("close"), "{name}");
-        c.expect_closed(5 * SECOND);
+        c.expect_closed(PATIENCE);
     }
 }
 
@@ -224,7 +225,7 @@ fn partial_head_is_closed_after_the_head_timeout() {
         took >= Duration::from_millis(200),
         "closed too early: {took:?}"
     );
-    c.expect_closed(5 * SECOND);
+    c.expect_closed(PATIENCE);
     assert!(srv.finish().contains(" closed: head timeout"));
 }
 
@@ -232,63 +233,77 @@ fn partial_head_is_closed_after_the_head_timeout() {
 fn a_trickling_head_does_not_extend_the_head_timeout() {
     let dir = fixture_dir();
     let srv = start(dir.path(), |o| {
-        o.head_timeout = Duration::from_millis(400);
-        o.idle_timeout = Duration::from_secs(60);
+        o.head_timeout = Duration::from_secs(1);
+        o.idle_timeout = NEVER;
     });
     let mut c = srv.client();
-    let start_t = Instant::now();
-    // One byte every 100 ms never completes the head; the server must still give up at 400 ms.
-    for b in b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nX-A: " {
-        if !c.try_send(&[*b]) {
+    // A byte every 50 ms or slower, and at least a minute's worth of them: the answer has to come
+    // while the head is still trickling in.
+    let head = format!(
+        "GET /hello.txt HTTP/1.1\r\nHost: t\r\nX-A: {}",
+        "a".repeat(1200)
+    );
+    let mut bytes = head.bytes();
+    loop {
+        let b = bytes
+            .next()
+            .expect("no answer while the head was trickling in");
+        if !c.try_send(&[b]) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
-        // Stop inside the drain that follows the 408: writing to a fully closed connection would
-        // reset it and could destroy the answer (RFC 9112 section 9.6 paragraph 9).
-        if start_t.elapsed() > Duration::from_millis(600) {
+        std::thread::sleep(Duration::from_millis(50));
+        // Looked at just before the next write: writing to a fully closed connection would reset
+        // it and could destroy the answer (RFC 9112 section 9.6 paragraph 9).
+        if c.has_input() {
             break;
         }
     }
     assert_eq!(c.response(false).status, 408);
-    assert!(start_t.elapsed() < Duration::from_millis(2500));
 }
 
 #[test]
 fn silent_connection_is_closed_after_the_idle_timeout_but_a_slow_head_is_not_idle() {
     let dir = fixture_dir();
+    // Long enough for a slow client to get its request in after connecting.
+    let idle = Duration::from_secs(3);
     let srv = start(dir.path(), |o| {
-        o.idle_timeout = Duration::from_millis(400);
-        o.head_timeout = Duration::from_secs(60);
+        o.idle_timeout = idle;
+        o.head_timeout = NEVER;
     });
     let mut c = srv.client();
+    // The server's wait starts once it has answered, so no earlier than this.
+    let asked = Instant::now();
     assert_eq!(c.get("/hello.txt").status, 200);
-    let took = c.expect_closed(5 * SECOND);
-    assert!(
-        took >= Duration::from_millis(250),
-        "closed too early: {took:?}"
-    );
+    c.expect_closed(PATIENCE);
+    let took = asked.elapsed();
+    assert!(took >= idle, "closed too early: {took:?}");
     // A connection that never sends anything is idle too.
     let mut silent = srv.client();
-    silent.expect_closed(5 * SECOND);
+    silent.expect_closed(PATIENCE);
 }
 
 #[test]
 fn the_connection_cap_closes_the_extra_connection_at_once() {
     let dir = fixture_dir();
-    let srv = start(dir.path(), |o| o.max_connections = 1);
+    let srv = start(dir.path(), |o| {
+        o.max_connections = 1;
+        o.idle_timeout = NEVER;
+        o.head_timeout = NEVER;
+    });
     let mut first = srv.client();
     assert_eq!(first.get("/hello.txt").status, 200);
     let mut second = srv.client();
-    let took = second.expect_closed(5 * SECOND);
-    assert!(took < Duration::from_secs(2));
+    // No time limit of the server's is as short as this, so only the cap can have closed it.
+    second.expect_closed(PATIENCE);
     // The first connection is unaffected.
     assert_eq!(first.get("/hello.txt").status, 200);
     // Once it goes away the slot is free again.
     drop(first);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         let mut c = srv.client();
-        c.send(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        // A refused connection may be gone before the request is written.
+        c.try_send(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
         let mut buf = [0u8; 16];
         let got = c.reader_mut().read(&mut buf).unwrap_or(0);
         if got > 0 {
@@ -341,11 +356,14 @@ fn quiet_logs_nothing() {
 fn max_runtime_stops_the_server_and_closes_open_connections() {
     let dir = fixture_dir();
     let srv = start(dir.path(), |o| {
-        o.max_runtime = Some(Duration::from_millis(500));
+        // The server stops by its own clock: this is the time the client has to get its answer.
+        o.max_runtime = Some(Duration::from_secs(5));
+        o.idle_timeout = NEVER;
+        o.head_timeout = NEVER;
     });
     let mut c = srv.client();
     assert_eq!(c.get("/hello.txt").status, 200);
-    c.expect_closed(5 * SECOND);
+    c.expect_closed(PATIENCE);
     let addr = srv.addr;
     srv.finish();
     // The listener is gone.

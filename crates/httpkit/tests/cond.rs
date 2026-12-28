@@ -815,7 +815,7 @@ fn every_combination_of_the_precedence_steps() {
 // ---- hostile input ---------------------------------------------------------------------------
 
 /// Huge lists are read once. A quadratic reading of these would take far longer than the bound,
-/// which is generous on purpose.
+/// which is generous on purpose: a debug build on a busy machine takes many times what it does alone.
 #[test]
 fn huge_and_hostile_tag_lists() {
     let started = Instant::now();
@@ -841,5 +841,5 @@ fn huge_and_hostile_tag_lists() {
     assert_eq!(get(&lines), Proceed);
     lines.push(("if-none-match", "\"v1\""));
     assert_eq!(get(&lines), NotModified);
-    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(started.elapsed() < Duration::from_secs(120));
 }

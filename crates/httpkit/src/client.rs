@@ -259,6 +259,9 @@ pub struct RequestSpec<'a> {
 }
 
 /// Credential fields, the query and any userinfo are redacted and the content is only counted.
+/// Names given to [`RedirectPolicy::sensitive_header`](crate::redirect::RedirectPolicy::sensitive_header)
+/// are not known here, so their values are shown, also in the spec of a
+/// [`Redirect`](crate::redirect::Redirect).
 impl fmt::Debug for RequestSpec<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {

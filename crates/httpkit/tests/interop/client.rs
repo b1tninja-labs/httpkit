@@ -2,6 +2,7 @@
 //! of `server.rs`, and `/trailers`, `/loop`, `/drip`, `/many`, `/coded` and `/untilclose`. Every response names the
 //! client's port in `X-Peer-Port`, so reuse of a connection can be seen.
 
+use std::cell::Cell;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -338,7 +339,34 @@ fn redirects(port: u16, peer: &Peer) {
     assert_eq!(followed, 3);
 }
 
-/// `/drip` sends a chunk every 50 ms for five seconds.
+/// A socket that notes when the first octet has been read.
+struct FirstOctet<'a> {
+    socket: &'a mut TcpStream,
+    at: &'a Cell<Option<Instant>>,
+}
+
+impl Read for FirstOctet<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.socket.read(buf)?;
+        if n > 0 && self.at.get().is_none() {
+            self.at.set(Some(Instant::now()));
+        }
+        Ok(n)
+    }
+}
+
+impl Write for FirstOctet<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.socket.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+/// `/drip` sends a chunk every 50 ms for five seconds. The limit is counted from the first octet of
+/// the response: counted from the request, it could pass before the peer had run at all.
 fn deadline(port: u16, peer: &Peer) {
     let mut link = Link::open(peer, port, ClientLimits::default());
     let spec = RequestSpec {
@@ -348,9 +376,15 @@ fn deadline(port: u16, peer: &Peer) {
         headers: &[],
         body: b"",
     };
-    let start = Instant::now();
-    let end = start + Duration::from_millis(500);
-    let mut stream = Deadline::new(&mut link.stream, || Instant::now() >= end);
+    let first = Cell::new(None);
+    let socket = FirstOctet {
+        socket: &mut link.stream,
+        at: &first,
+    };
+    let limit = Duration::from_millis(500);
+    let mut stream = Deadline::new(socket, || {
+        first.get().is_some_and(|at: Instant| at.elapsed() >= limit)
+    });
     let result = exchange(&mut link.connection, &mut stream, &spec);
     assert!(
         matches!(&result, Err(ExchangeError::Io(e)) if e.kind() == ErrorKind::TimedOut),
@@ -358,8 +392,6 @@ fn deadline(port: u16, peer: &Peer) {
     );
     assert!(stream.passed() && link.connection.response_started());
     assert!(!link.connection.is_reusable());
-    let took = start.elapsed();
-    assert!(took < Duration::from_secs(4), "{took:?}");
 }
 
 fn refused(port: u16, peer: &Peer, target: &str, limits: ClientLimits) -> ClientError {

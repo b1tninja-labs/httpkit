@@ -13,6 +13,11 @@ use httpkit_cli::{ServeOptions, Server, StopHandle};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// How long a client waits for something that should happen. It only ends a failing test, so it is
+/// far more than a loaded machine needs, and still less than the server's default idle timeout
+/// (30 s), which must not be able to stand in for a close under test.
+pub const PATIENCE: Duration = Duration::from_secs(20);
+
 /// A uniquely named directory below the system temp directory, removed on drop.
 pub struct TempDir(PathBuf);
 
@@ -144,7 +149,7 @@ pub struct Client {
 impl Client {
     pub fn connect(addr: SocketAddr) -> Self {
         let s = TcpStream::connect(addr).expect("connect");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(PATIENCE)).unwrap();
         Self {
             reader: BufReader::new(s),
         }
@@ -152,6 +157,18 @@ impl Client {
 
     pub fn reader_mut(&mut self) -> &mut BufReader<TcpStream> {
         &mut self.reader
+    }
+
+    /// Whether the server has sent anything, or closed, that has not been read. Does not wait.
+    pub fn has_input(&mut self) -> bool {
+        if !self.reader.buffer().is_empty() {
+            return true;
+        }
+        let s = self.reader.get_ref();
+        s.set_nonblocking(true).unwrap();
+        let peeked = s.peek(&mut [0]);
+        s.set_nonblocking(false).unwrap();
+        !matches!(peeked, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     }
 
     /// Like `send`, but reports a failed write instead of panicking.
