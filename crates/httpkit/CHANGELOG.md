@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-27
+
+No item or trait implementation of 0.2.0 is removed; a program that builds against 0.2.0 builds against this.
+
+- **Fix, security:** `Debug` printed what should not be logged. In 0.2.0, `{:?}` of a request or response shows
+  `Authorization`, cookies and buffered octets. Now the values of credential fields (`Authorization`,
+  `Proxy-Authorization`, `Cookie`, `Set-Cookie` and common key fields, names compared without regard to case), the
+  query, fragment and userinfo of targets and of `Location`, `Content-Location` and `Referer`, and the userinfo of a
+  `Host` field are redacted, and content and buffered octets are shown as a length. `ResponseError`, from
+  `encode_head`, redacts the same field values in its message. **Behaviour change** to output text only.
+- **Fix:** `ResponseError` from `encode_head` escapes the field name it refused, so a name holding a line break or
+  another control character cannot add lines to a log.
 - `client::exchange_to`: an exchange whose response content is written to a `std::io::Write` sink as it is decoded,
   under a cap given with the call (it takes the place of `ClientLimits::max_body` for that exchange). Returns
   `Streamed`; fails with `StreamError`, which tells a sink failure from a failed exchange. A body cut short is an error.
@@ -9,24 +21,12 @@
   up, asked before every read, write and flush. It reads no clock and cannot interrupt a blocked call.
 - `redirect` module: following `301`, `302`, `303`, `307` and `308` without I/O (`Redirect`, `RedirectPolicy`, `Step`,
   `NextHop`, `RedirectError`), and `follow` over a closure that performs one exchange. A hop limit, a caller predicate
-  over the next absolute target, `Authorization`, `Cookie`,
-  `Proxy-Authorization`, common key fields such as `X-API-Key`, `Referer` and `Origin` removed when the origin changes,
-  no `https` to `http` unless asked, method and content changed as RFC 9110 15.4 allows or requires. Content is not sent to another origin
-  unless `RedirectPolicy::allow_cross_origin_content` says so (`RedirectError::CrossOriginContent`).
+  over the next absolute target, and method and content changed as RFC 9110 15.4 allows or requires. When the origin
+  changes, `Authorization`, `Cookie`, `Proxy-Authorization`, common key fields such as `X-API-Key`, `Referer`,
+  `Origin` and the fields the caller names are removed. No `https` to `http`, and no content to another origin, unless
+  the policy says so.
 - `uri` module: a strict parser for `http` and `https` URIs (`HttpUri`, `Scheme`, `UriError`) and RFC 3986 section 5
-  reference resolution (`resolve`, `HttpUri::join`).
-- `client::exchange_to`: after a sink failure the connection holds no response to take. **Behaviour change** to an
-  unreleased function: a response that had ended when the sink failed stayed for `poll_response`, its body holding
-  only the content the sink had not taken.
-- `Debug` no longer prints what should not be logged: the values of credential fields (`Authorization`,
-  `Proxy-Authorization`, `Cookie`, `Set-Cookie` and common key fields, names compared without regard to case; for a
-  `Redirect` also those named to `sensitive_header`), the query, fragment and userinfo of targets and of `Location`,
-  `Content-Location` and `Referer`, the userinfo of a `Host` field, and content and buffered octets, which are shown as a length. `ResponseError`, from
-  `encode_head`, redacts the same field values in its message. **Behaviour change** to output text only.
-  `HttpUri`'s `Display` is the URI itself and is unchanged.
-- Additions only to the public API: no item or trait implementation is removed.
-- `ResponseError` from `encode_head` escapes the field name it refused, so a name holding a line break or another
-  control character cannot add lines to a log.
+  reference resolution (`resolve`, `HttpUri::join`). `HttpUri`'s `Display` is the whole URI, query included.
 
 ## Unreleased (0.2.0)
 

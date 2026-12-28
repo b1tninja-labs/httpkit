@@ -5,9 +5,8 @@ decides the response and produces the bytes; it owns no socket, no clock and no 
 `FileProvider`; the caller moves bytes. Extracted from `pxekit-http` (UEFI HTTP Boot); the UEFI-specific parts
 (boot-URL composition for DHCP options 67 and 59, the UEFI content-type labels) stay in pxekit.
 
-Status: **0.1.0 is on crates.io; this tree holds the unreleased 0.2.0 work** (`CHANGELOG.md`). Not yet at the scope of
-`PLAN.md`: what is built is listed under "What is built" below; the rest of `ROADMAP.md` (body events, chunked
-responses, deadlines as data) is open. The `httpkit-cli` crate has the `httpkit serve` and `httpkit check` commands.
+Status: **0.2.1.** Releases are on crates.io, and `CHANGELOG.md` says what each holds. Not yet at the scope of
+`PLAN.md`: what is built is listed under "What is built" below; what is not is marked `[open]` in `ROADMAP.md`. The `httpkit-cli` crate has the `httpkit serve` and `httpkit check` commands.
 
 **No TLS.** Everything here is plain `http://`. TLS belongs to a sibling (`tlskit`) composed by the program that owns
 the socket; see `PLAN.md`.

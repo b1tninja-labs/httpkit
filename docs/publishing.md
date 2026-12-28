@@ -1,7 +1,7 @@
 # Publishing to crates.io
 
-Nothing here has been run. `publish = false` is set in `crates/httpkit/Cargo.toml` (and in `crates/httpkit-cli/Cargo.toml`
-until publish time), no tag has been pushed and there is no git remote. The procedure is the owner's runbook
+Both crates are on crates.io at 0.2.0. A release is a `v<version>` tag on a pushed commit, which runs
+`.github/workflows/release.yml`; the first-publish steps below are done and are kept for the record. The procedure is the owner's runbook
 (`D:\temp\claude\PUBLISHING-RUNBOOK.md`); this page records what is specific to httpkit.
 
 ## What publishes

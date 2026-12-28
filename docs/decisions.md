@@ -25,6 +25,9 @@ secrets when printing but forwards to the new origin.
 
 ## 2. Should the redaction and redirect work be released now, and as which version?
 
+**The owner asked on 2026-12-27 for 0.2.1 to be prepared.** It is not tagged. Entry 4 and batch item b still change
+what the release fixes in place.
+
 The published 0.2.0 derives `Debug` on requests and responses, so `{:?}` prints `Authorization` and cookies. The fix is
 unreleased.
 
